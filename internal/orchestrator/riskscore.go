@@ -80,7 +80,18 @@ func CalculateRiskScore(f *Finding) float64 {
 		categoryBonus = 15.0
 	}
 
-	finalScore := (baseScore * reachabilityMultiplier * exposureMultiplier) + categoryBonus
+	// FIRST EPSS probability boost (up to +15 points based on 30-day exploit likelihood)
+	epssBonus := 0.0
+	if f.EPSS > 0 {
+		epssBonus = math.Min(1.0, math.Max(0.0, f.EPSS)) * 15.0
+	}
+
+	finalScore := (baseScore * reachabilityMultiplier * exposureMultiplier) + categoryBonus + epssBonus
+
+	// CISA KEV boost: confirmed active exploitation always prioritizes above theoretical flaws.
+	if f.KEV {
+		finalScore = math.Max(finalScore+20.0, 85.0)
+	}
 
 	// Clamp to 0.0 - 100.0
 	if finalScore > 100.0 {

@@ -1,23 +1,29 @@
 package orchestrator
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
 
+// MaxScanFileSize is the per-file size limit (2 MiB) for embedded text scanners.
+const MaxScanFileSize = 2 * 1024 * 1024
+
 // DiscoveryResult details the detected technical stack, manifests, and files in a target directory.
 type DiscoveryResult struct {
-	RepoPath    string   `json:"repo_path"`
-	TargetURL   string   `json:"target_url,omitempty"`
-	Languages   []string `json:"languages"`
-	Manifests   []string `json:"manifests"`
-	Lockfiles   []string `json:"lockfiles"`
-	IaCFiles    []string `json:"iac_files"`
-	EntryPoints []string `json:"entry_points"`
-	HasGit      bool     `json:"has_git"`
-	TotalFiles  int      `json:"total_files"`
+	RepoPath    string        `json:"repo_path"`
+	TargetURL   string        `json:"target_url,omitempty"`
+	Languages   []string      `json:"languages"`
+	Manifests   []string      `json:"manifests"`
+	Lockfiles   []string      `json:"lockfiles"`
+	IaCFiles    []string      `json:"iac_files"`
+	EntryPoints []string      `json:"entry_points"`
+	HasGit      bool          `json:"has_git"`
+	TotalFiles  int           `json:"total_files"`
+	Files       []string      `json:"-"` // relative slash paths of scannable text files (single-walk reuse)
+	Skipped     []SkippedFile `json:"skipped,omitempty"`
 }
 
 // Discover analyzes the workspace path and detects applicable stacks, languages, and manifests.
@@ -64,6 +70,11 @@ func Discover(repoPath string) (*DiscoveryResult, error) {
 
 	err = filepath.Walk(absPath, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
+			rel, rerr := filepath.Rel(absPath, path)
+			if rerr != nil {
+				rel = path
+			}
+			result.Skipped = append(result.Skipped, SkippedFile{Path: filepath.ToSlash(rel), Reason: "unreadable"})
 			return nil
 		}
 
@@ -82,6 +93,15 @@ func Discover(repoPath string) (*DiscoveryResult, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		baseName := strings.ToLower(info.Name())
+
+		// Record scannable files vs skipped files for single-pass reuse & transparency.
+		if info.Size() > MaxScanFileSize {
+			result.Skipped = append(result.Skipped, SkippedFile{Path: rel, Reason: "too-large"})
+		} else if isBinaryFile(path) {
+			result.Skipped = append(result.Skipped, SkippedFile{Path: rel, Reason: "binary"})
+		} else {
+			result.Files = append(result.Files, rel)
+		}
 
 		// Manifest & Lockfile detection
 		switch baseName {
@@ -207,7 +227,23 @@ func Discover(repoPath string) (*DiscoveryResult, error) {
 	sort.Strings(result.Lockfiles)
 	sort.Strings(result.IaCFiles)
 	sort.Strings(result.EntryPoints)
+	sort.Strings(result.Files)
+	sort.Slice(result.Skipped, func(i, j int) bool {
+		return result.Skipped[i].Path < result.Skipped[j].Path
+	})
 	result.TotalFiles = totalFiles
 
 	return result, err
+}
+
+// isBinaryFile peeks at the first 512 bytes for a NUL byte (standard Git heuristic).
+func isBinaryFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	return bytes.IndexByte(buf[:n], 0) >= 0
 }

@@ -22,7 +22,12 @@ import (
 )
 
 func newBaselineCmd() *cobra.Command {
-	return &cobra.Command{
+	var (
+		owner   string
+		reason  string
+		expires string
+	)
+	cmd := &cobra.Command{
 		Use:   "baseline [path]",
 		Short: "Accept current findings into baseline so subsequent scans only alert on new flaws",
 		Args:  cobra.MaximumNArgs(1),
@@ -62,15 +67,26 @@ func newBaselineCmd() *cobra.Command {
 				os.Exit(2)
 			}
 
-			savedPath, err := baseline.Save(absRepo, result.Findings)
+			savedPath, err := baseline.SaveWithOptions(absRepo, result.Findings, baseline.SaveOptions{
+				Owner:   owner,
+				Reason:  reason,
+				Expires: expires,
+			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to write baseline file: %v\n", err)
 				os.Exit(2)
 			}
 
 			fmt.Printf("✅ Accepted %d findings into baseline.\n", len(result.Findings))
+			if owner != "" || reason != "" || expires != "" {
+				fmt.Printf("   Owner=%q Reason=%q Expires=%q\n", owner, reason, expires)
+			}
 			fmt.Printf("📁 Saved baseline configuration: %s\n", savedPath)
 			fmt.Println("Subsequent scans running with --baseline will ignore these existing findings.")
 		},
 	}
+	cmd.Flags().StringVar(&owner, "owner", "", "Owner responsible for reviewing this baseline (e.g. @appsec)")
+	cmd.Flags().StringVar(&reason, "reason", "", "Justification for accepting current findings")
+	cmd.Flags().StringVar(&expires, "expires", "", "Optional expiration date (YYYY-MM-DD); expired entries stop suppressing")
+	return cmd
 }

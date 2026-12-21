@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -75,6 +77,14 @@ func validateConfig(cfg *Config) error {
 		}
 	}
 
+	for _, supp := range cfg.Ignore.Findings {
+		if supp.Expires != "" {
+			if _, err := time.Parse("2006-01-02", supp.Expires); err != nil {
+				return fmt.Errorf("suppression %q: expires must be YYYY-MM-DD", supp.ID)
+			}
+		}
+	}
+
 	// Validation: threshold levels
 	if cfg.Thresholds.FailOn != "" {
 		validLevels := map[string]bool{
@@ -126,33 +136,29 @@ func Audit(cfg *Config) []string {
 	return warnings
 }
 
-// ShouldIgnorePath checks if a given relative file path matches any ignore glob.
+// ShouldIgnorePath matches ignore globs on whole path segments. "**" spans
+// directories, "*" and "?" stay inside one segment. A pattern without a slash
+// also matches the base name.
 func (c *Config) ShouldIgnorePath(relPath string) bool {
-	normalized := filepath.ToSlash(relPath)
+	p := filepath.ToSlash(relPath)
 	for _, pattern := range c.Ignore.Paths {
-		cleanPattern := filepath.ToSlash(pattern)
-		// Check for double star recursive directory match
-		if strings.HasSuffix(cleanPattern, "/**") {
-			prefix := strings.TrimSuffix(cleanPattern, "/**")
-			prefix = strings.TrimPrefix(prefix, "**/")
-			if strings.Contains(normalized, prefix+"/") || strings.HasPrefix(normalized, prefix+"/") || normalized == prefix {
-				return true
-			}
-		}
-		if match, _ := filepath.Match(cleanPattern, normalized); match {
+		pat := filepath.ToSlash(pattern)
+		if globMatch(pat, p) || (!strings.Contains(pat, "/") && globMatch(pat, path.Base(p))) {
 			return true
-		}
-		if match, _ := filepath.Match(cleanPattern, filepath.Base(normalized)); match {
-			return true
-		}
-		if strings.HasPrefix(cleanPattern, "**/*") {
-			suffix := strings.TrimPrefix(cleanPattern, "**/*")
-			if strings.HasSuffix(normalized, suffix) {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func globMatch(pattern, name string) bool {
+	q := regexp.QuoteMeta(pattern)
+	q = strings.ReplaceAll(q, `/\*\*`+"", `(?:/.*)?`)
+	q = strings.ReplaceAll(q, `\*\*/`, `(?:.*/)?`)
+	q = strings.ReplaceAll(q, `\*\*`, `.*`)
+	q = strings.ReplaceAll(q, `\*`, `[^/]*`)
+	q = strings.ReplaceAll(q, `\?`, `[^/]`)
+	ok, _ := regexp.MatchString("^"+q+"$", name)
+	return ok
 }
 
 // ShouldIgnoreFinding checks whether a finding ID is in the suppressed findings list and not expired.

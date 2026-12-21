@@ -51,7 +51,10 @@ type Finding struct {
 	Severity          string    `json:"severity"`
 	CWE               string    `json:"cwe,omitempty"`
 	CVE               string    `json:"cve,omitempty"`
+	Package           string    `json:"package,omitempty"` // name@version for SCA
 	CVSS              float64   `json:"cvss,omitempty"`
+	EPSS              float64   `json:"epss,omitempty"` // 0.0–1.0 exploit probability (FIRST EPSS)
+	KEV               bool      `json:"kev,omitempty"`  // true if listed in CISA Known Exploited Vulnerabilities
 	File              string    `json:"file"`
 	LineStart         int       `json:"line_start"`
 	LineEnd           int       `json:"line_end"`

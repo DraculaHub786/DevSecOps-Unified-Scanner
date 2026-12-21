@@ -346,10 +346,40 @@ func CorrelateAndDeduplicate(findings []Finding) []Finding {
 		var key string
 		canonType := CanonicalIssueType(f.Category, f.Rule)
 		if f.Category == CategorySecret && f.File != "" && f.LineStart > 0 {
-			key = fmt.Sprintf("secret:%s:%d", f.File, f.LineStart)
+			// Merge cross-tool reports of the same secret on a line (e.g. gitleaks + semgrep
+			// where one side uses "[REDACTED_SECRET]"), while preserving multiple distinct
+			// secrets that happen to appear on the same line.
+			prefix := fmt.Sprintf("secret:%s:%d:", f.File, f.LineStart)
+			snip := strings.TrimSpace(f.Snippet)
+			if snip == "" || snip == "[REDACTED_SECRET]" {
+				key = prefix + "generic"
+				for _, k := range order {
+					if strings.HasPrefix(k, prefix) {
+						key = k
+						break
+					}
+				}
+			} else {
+				key = prefix + strings.ToLower(f.Rule) + ":" + snip
+				// If a generic cross-tool entry already exists on this line, join it.
+				if _, ok := merged[prefix+"generic"]; ok {
+					key = prefix + "generic"
+				}
+			}
 		} else if f.CVE != "" && f.File != "" {
 			// For SCA dependencies, key by CVE and manifest file (deduplicating across OSV, Trivy, govulncheck)
-			key = fmt.Sprintf("cve:%s:%s", strings.ToUpper(f.CVE), f.File)
+			prefix := fmt.Sprintf("cve:%s:%s:", strings.ToUpper(f.CVE), f.File)
+			// Engines differ on the Go "v" prefix, so drop it before comparing.
+			key = prefix + strings.Replace(strings.ToLower(f.Package), "@v", "@", 1)
+			// An engine that reports no package joins the first match for this CVE.
+			if f.Package == "" {
+				for _, k := range order {
+					if strings.HasPrefix(k, prefix) {
+						key = k
+						break
+					}
+				}
+			}
 		} else if canonType != "" && f.File != "" && f.LineStart > 0 {
 			// Canonical issue key: (category, normalized-issue-type, file, line) (P-14)
 			key = fmt.Sprintf("canon:%s:%s:%d", canonType, f.File, f.LineStart)

@@ -18,13 +18,13 @@ func TestShouldFailGating(t *testing.T) {
 		want     bool
 	}{
 		{
-			name:   "non ci mode does not fail even with critical findings",
+			name:   "non ci mode also fails on critical findings",
 			ciMode: false,
 			failOn: "high",
 			findings: []orchestrator.Finding{
 				{Severity: orchestrator.SeverityCritical},
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name:   "ci mode fails when finding meets threshold",

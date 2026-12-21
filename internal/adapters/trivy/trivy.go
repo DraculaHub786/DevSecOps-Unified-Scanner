@@ -304,7 +304,7 @@ func (a *TrivyAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Con
 
 		// Vulnerabilities (SCA second opinion engine - T-056)
 		for _, vuln := range res.Vulnerabilities {
-			findingID := orchestrator.GenerateID("trivy", vuln.VulnerabilityID, relFile, 1)
+			findingID := orchestrator.GenerateID("trivy", vuln.VulnerabilityID+"|"+vuln.PkgName+"@"+vuln.InstalledVersion, relFile, 1)
 			if cfg.ShouldIgnoreFinding(findingID) {
 				continue
 			}
@@ -333,6 +333,7 @@ func (a *TrivyAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Con
 				Rule:        vuln.VulnerabilityID,
 				Severity:    sev,
 				CVE:         vuln.VulnerabilityID,
+				Package:     vuln.PkgName + "@" + vuln.InstalledVersion,
 				CWE:         cwe,
 				CVSS:        cvss,
 				File:        relFile,
@@ -512,7 +513,7 @@ func ScanImage(ctx context.Context, imageName string) ([]orchestrator.Finding, e
 		}
 
 		for _, vuln := range res.Vulnerabilities {
-			findingID := orchestrator.GenerateID("trivy", vuln.VulnerabilityID, imageName, 1)
+			findingID := orchestrator.GenerateID("trivy", vuln.VulnerabilityID+"|"+vuln.PkgName+"@"+vuln.InstalledVersion, imageName, 1)
 			snippet := fmt.Sprintf("%s@%s", vuln.PkgName, vuln.InstalledVersion)
 			cwe := "CWE-1395"
 			if len(vuln.CweIDs) > 0 {
@@ -530,6 +531,7 @@ func ScanImage(ctx context.Context, imageName string) ([]orchestrator.Finding, e
 				Rule:        vuln.VulnerabilityID,
 				Severity:    mapTrivySeverity(vuln.Severity),
 				CVE:         vuln.VulnerabilityID,
+				Package:     vuln.PkgName + "@" + vuln.InstalledVersion,
 				CWE:         cwe,
 				File:        imageName,
 				LineStart:   1,

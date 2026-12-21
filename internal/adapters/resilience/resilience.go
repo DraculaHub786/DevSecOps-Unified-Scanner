@@ -82,38 +82,50 @@ func (a *ResilienceAdapter) Run(ctx context.Context, repoPath string, cfg *confi
 		},
 	}
 
-	var findings []orchestrator.Finding
-	hasHTTPRoutes := false
-	hasRateLimiter := false
-
-	err := filepath.Walk(repoPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info.IsDir() {
-			base := info.Name()
-			if base == ".git" || base == "node_modules" || base == "vendor" || base == ".sentinel" {
-				return filepath.SkipDir
+	// Reuse DiscoveryResult.Files when available (single-walk optimization).
+	var files []string
+	if discovery != nil && len(discovery.Files) > 0 {
+		files = discovery.Files
+	} else {
+		_ = filepath.Walk(repoPath, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
 			}
+			if info.IsDir() {
+				base := info.Name()
+				if base == ".git" || base == "node_modules" || base == "vendor" || base == ".sentinel" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, _ := filepath.Rel(repoPath, path)
+			files = append(files, filepath.ToSlash(rel))
 			return nil
-		}
+		})
+	}
 
-		rel, _ := filepath.Rel(repoPath, path)
-		rel = filepath.ToSlash(rel)
+	var (
+		hasHTTPRoutes  bool
+		hasRateLimiter bool
+		flagCh         = make(chan [2]bool, len(files)+1)
+	)
 
+	findings, err := orchestrator.ScanFiles(ctx, files, func(rel string) ([]orchestrator.Finding, error) {
 		if cfg.ShouldIgnorePath(rel) {
-			return nil
+			return nil, nil
 		}
-
-		ext := strings.ToLower(filepath.Ext(path))
-
-		file, err := os.Open(path)
+		ext := strings.ToLower(filepath.Ext(rel))
+		fullPath := filepath.Join(repoPath, filepath.FromSlash(rel))
+		file, err := os.Open(fullPath)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		defer file.Close()
 
+		var localFindings []orchestrator.Finding
+		localRoute, localLimiter := false, false
 		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 64*1024), orchestrator.MaxScanFileSize+1)
 		lineNum := 0
 		for scanner.Scan() {
 			lineNum++
@@ -125,7 +137,7 @@ func (a *ResilienceAdapter) Run(ctx context.Context, repoPath string, cfg *confi
 				strings.Contains(line, "rate.NewLimiter") ||
 				strings.Contains(line, "flask_limiter") ||
 				strings.Contains(line, "slowapi") {
-				hasRateLimiter = true
+				localLimiter = true
 			}
 
 			// Check HTTP routes presence
@@ -134,7 +146,7 @@ func (a *ResilienceAdapter) Run(ctx context.Context, repoPath string, cfg *confi
 				strings.Contains(line, "app.post(") ||
 				strings.Contains(line, "@app.route(") ||
 				strings.Contains(line, "router.") {
-				hasHTTPRoutes = true
+				localRoute = true
 			}
 
 			for _, r := range rules {
@@ -176,16 +188,24 @@ func (a *ResilienceAdapter) Run(ctx context.Context, repoPath string, cfg *confi
 					}
 					f.RiskScore = orchestrator.CalculateRiskScore(&f)
 					f.FixSuggestion = orchestrator.GenerateRemediation(repoPath, &f)
-					findings = append(findings, f)
+					localFindings = append(localFindings, f)
 				}
 			}
 		}
-		if err := scanner.Err(); err != nil {
-			return nil
+		if localRoute || localLimiter {
+			flagCh <- [2]bool{localRoute, localLimiter}
 		}
-
-		return nil
+		return localFindings, nil
 	})
+	close(flagCh)
+	for fl := range flagCh {
+		if fl[0] {
+			hasHTTPRoutes = true
+		}
+		if fl[1] {
+			hasRateLimiter = true
+		}
+	}
 
 	// If the repo exposes HTTP routes but has zero rate-limiting middleware configured
 	if hasHTTPRoutes && !hasRateLimiter {

@@ -32,7 +32,50 @@ func addSharedScanFlags(cmd *cobra.Command, flags *sharedScanFlags) {
 }
 
 func newSecretsCmd() *cobra.Command {
-	return createCategoryShortcutCmd("secrets", "Scan for hardcoded secrets, API tokens, and credentials", "secrets")
+	flags := &sharedScanFlags{}
+	var history bool
+	cmd := &cobra.Command{
+		Use:   "secrets [path]",
+		Short: "Scan for hardcoded secrets, API tokens, and credentials",
+		Args:  cobra.MaximumNArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			if flags.noColor {
+				report.DisableColors()
+			}
+			path := "."
+			if len(args) > 0 {
+				path = args[0]
+			}
+			if history {
+				scanHistoryFlag = true
+				defer func() { scanHistoryFlag = false }()
+			}
+			runScanInternal(
+				path,
+				flags.configPath,
+				[]string{"secrets"},
+				nil,
+				flags.changedOnly,
+				nil,
+				flags.failOn,
+				flags.formatStr,
+				flags.outFile,
+				flags.ciMode,
+				flags.allowLite,
+				flags.useBaseline,
+				"",
+				flags.offline,
+				false,
+				"",
+				false,
+				false,
+				false,
+			)
+		},
+	}
+	addSharedScanFlags(cmd, flags)
+	cmd.Flags().BoolVar(&history, "history", false, "Scan git commit history for previously committed secrets")
+	return cmd
 }
 
 func newDepsCmd() *cobra.Command {

@@ -105,6 +105,7 @@ func newScanCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&resilienceFlag, "resilience", false, "Enable resilience/DoS posture checks")
 	cmd.Flags().BoolVar(&ciMode, "ci", false, "CI mode: fail build on threshold and halt if missing tools unless --allow-lite")
 	cmd.Flags().BoolVar(&allowLite, "allow-lite", false, "Allow embedded fallback engines to run in --ci mode without failing")
+	cmd.Flags().BoolVar(&noFail, "no-fail", false, "Report only: exit 0 even when findings reach the threshold")
 	cmd.Flags().BoolVar(&useBaseline, "baseline", false, "Filter out accepted baseline findings from .sentinel/baseline.json")
 	cmd.Flags().BoolVar(&changedOnly, "changed-only", false, "Scan only modified and uncommitted files in git workspace")
 	cmd.Flags().StringVar(&sinceRef, "since", "", "Scan files changed since git ref or commit SHA (e.g. main, HEAD~1)")
@@ -169,10 +170,13 @@ func runScanInternal(
 	} else {
 		loaded, err := config.Load(absRepo)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to load .sentinel.yml: %v (using defaults)\n", err)
-			loaded = config.DefaultConfig()
+			fmt.Fprintf(os.Stderr, "Error: invalid .sentinel.yml: %v\n", err)
+			os.Exit(2)
 		}
 		cfg = loaded
+		if !ciMode && !trustRepoPolicy && restrictRepoPolicy(cfg) {
+			fmt.Fprintln(os.Stderr, "Repo policy tried to weaken the scan; ignored. Use --trust-repo-policy to accept it.")
+		}
 	}
 
 	if auditWarnings := config.Audit(cfg); len(auditWarnings) > 0 {
@@ -183,6 +187,10 @@ func runScanInternal(
 
 	if offline {
 		cfg.Offline = true
+	}
+
+	if scanHistoryFlag {
+		cfg.Scanners.Secrets.ScanHistory = true
 	}
 
 	if failOn != "" {
@@ -249,12 +257,8 @@ func runScanInternal(
 		}
 	}
 
-	scanStartTime := time.Now()
 	result, err := scheduler.Execute(context.Background(), cfg, opts)
 	if liveHUD != nil {
-		if elapsed := time.Since(scanStartTime); elapsed < 1800*time.Millisecond {
-			time.Sleep(1800*time.Millisecond - elapsed)
-		}
 		if result != nil {
 			liveHUD.SetFindings(result.Summary.Critical, result.Summary.High, result.Summary.Medium, result.Summary.Low)
 		}
@@ -403,18 +407,26 @@ func runScanInternal(
 	}
 
 	// Gating check for CI mode exit code
-	if shouldFailGating(ciMode, cfg.Thresholds.FailOn, result.Findings) {
+	for _, c := range result.Coverage {
+		if c.Status == "failed" || c.Status == "partial" {
+			fmt.Fprintf(os.Stderr, "Scan incomplete: %s %s: %s\n", c.Category, c.Status, c.Detail)
+			os.Exit(2)
+		}
+	}
+	if !noFail && shouldFailGating(ciMode, cfg.Thresholds.FailOn, result.Findings) {
 		os.Exit(1)
 	}
 
 	os.Exit(0)
 }
 
-func shouldFailGating(ciMode bool, failOn string, findings []orchestrator.Finding) bool {
-	if !ciMode {
-		return false
-	}
+// noFail is set by --no-fail for report-only runs.
+var noFail bool
 
+// scanHistoryFlag is set by `sentinel secrets --history`.
+var scanHistoryFlag bool
+
+func shouldFailGating(ciMode bool, failOn string, findings []orchestrator.Finding) bool {
 	failRank := orchestrator.SeverityRank(failOn)
 	for _, f := range findings {
 		if orchestrator.SeverityRank(f.Severity) >= failRank {

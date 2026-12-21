@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,6 +12,8 @@ import (
 	"time"
 
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/config"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/intel"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/toolpath"
 )
 
 // ErrPartial indicates that a scanner completed with non-fatal syntax or parsing errors on some files.
@@ -172,6 +173,20 @@ func Summarize(findings []Finding) SeveritySummary {
 	return s
 }
 
+// requiresFullRescan reports whether any changed file is a policy or rule definition
+// that invalidates incremental narrowing.
+func requiresFullRescan(changed []string) bool {
+	for _, raw := range changed {
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(raw)))
+		if base == ".sentinel.yml" || base == ".sentinel.yaml" ||
+			base == ".gitleaks.toml" || base == ".semgrepignore" ||
+			strings.HasPrefix(base, "sast-rules") {
+			return true
+		}
+	}
+	return false
+}
+
 // filterToChangedFiles keeps findings whose file is part of the change set. Resilience
 // findings are repo-level posture checks with a synthetic file name, so they are kept.
 func filterToChangedFiles(findings []Finding, changed []string) []Finding {
@@ -235,6 +250,22 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 	discovery, err := Discover(opts.RepoPath)
 	if err != nil {
 		return nil, fmt.Errorf("discovery phase failed: %w", err)
+	}
+	if opts.Incremental && len(opts.ChangedFiles) > 0 && !requiresFullRescan(opts.ChangedFiles) {
+		changedSet := make(map[string]bool, len(opts.ChangedFiles))
+		for _, raw := range opts.ChangedFiles {
+			c := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(raw), "./"))
+			if c != "" {
+				changedSet[c] = true
+			}
+		}
+		var narrow []string
+		for _, f := range discovery.Files {
+			if changedSet[f] {
+				narrow = append(narrow, f)
+			}
+		}
+		discovery.Files = narrow
 	}
 	if opts.TargetURL != "" {
 		discovery.TargetURL = opts.TargetURL
@@ -337,8 +368,8 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 					coverageMap[ad.Category()] = CoverageLine{
 						Category: ad.Category(),
 						Engine:   EngineExternal,
-						Status:   "ran",
-						Detail:   "partial results returned",
+						Status:   "partial",
+						Detail:   "partial results returned: " + err.Error(),
 					}
 					allFindings = append(allFindings, res...)
 					return
@@ -399,7 +430,7 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 					"nuclei":   "nuclei",
 				}
 				if bin, ok := binMap[ad.Name()]; ok {
-					if _, err := findToolBinary(bin); err != nil {
+					if _, err := toolpath.Find(bin); err != nil {
 						engine = EngineEmbedded
 					}
 				}
@@ -436,6 +467,25 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		warnings = append(warnings, "osv: embedded advisory list has 7 entries; install osv-scanner for full coverage")
 	}
 
+	// Report skipped files for transparency (roadmap 4.4)
+	if discovery != nil && len(discovery.Skipped) > 0 {
+		tooLarge, binary, unreadable := 0, 0, 0
+		for _, sf := range discovery.Skipped {
+			switch sf.Reason {
+			case "too-large":
+				tooLarge++
+			case "binary":
+				binary++
+			default:
+				unreadable++
+			}
+		}
+		if tooLarge > 0 || unreadable > 0 {
+			warnings = append(warnings, fmt.Sprintf("skipped %d file(s): %d too-large (>2MB), %d unreadable, %d binary",
+				len(discovery.Skipped), tooLarge, unreadable, binary))
+		}
+	}
+
 	// Determine overall mode. A deliberately requested offline run, or an unreachable
 	// network, degrades a single category to an embedded advisory list but is reported
 	// as "degraded" — it must not be presented as a lite fallback, because every
@@ -469,7 +519,43 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		return nil, fmt.Errorf("CI mode error: %s degraded (network unreachable). Use --offline to scan with embedded advisories deliberately, or restore network access", strings.Join(names, ", "))
 	}
 
-	// 4. Correlate and Deduplicate
+	// 4. Supply-chain manifest check (typosquatting / known malicious packages)
+	if discovery != nil && len(discovery.Manifests) > 0 && (len(categoryFilter) == 0 || categoryFilter[CategorySCA]) && !skipFilter[CategorySCA] {
+		for _, alert := range intel.ScanManifests(opts.RepoPath, discovery.Manifests) {
+			sev := SeverityHigh
+			rule := "supplychain-typosquat"
+			cwe := "CWE-1357"
+			if alert.Kind == "known-malicious" {
+				sev = SeverityCritical
+				rule = "supplychain-malicious-package"
+				cwe = "CWE-506"
+			}
+			id := GenerateID("sentinel-intel", rule+"|"+alert.Package, alert.File, alert.Line)
+			if cfg != nil && cfg.ShouldIgnoreFinding(id) {
+				continue
+			}
+			allFindings = append(allFindings, Finding{
+				ID:          id,
+				Source:      "sentinel-intel",
+				Engine:      EngineNative,
+				Category:    CategorySCA,
+				Rule:        rule,
+				Severity:    sev,
+				Package:     alert.Package + "@" + alert.Version,
+				CWE:         cwe,
+				OWASP:       "A06:2021-Vulnerable and Outdated Components",
+				File:        alert.File,
+				LineStart:   alert.Line,
+				LineEnd:     alert.Line,
+				Message:     alert.Message,
+				Snippet:     alert.Package + "@" + alert.Version,
+				FirstSeen:   time.Now().UTC(),
+				Fingerprint: GenerateFingerprint(CategorySCA, rule, alert.File, alert.Package),
+			})
+		}
+	}
+
+	// 4a. Correlate and Deduplicate
 	if opts.OnProgress != nil {
 		opts.OnProgress("correlate", "Deduplicating findings & scoring contextual risk...")
 	}
@@ -482,7 +568,8 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		deduped = filterToChangedFiles(deduped, opts.ChangedFiles)
 	}
 
-	// 5. Score & Generate Remediation
+	// 5. Enrich with local KEV/EPSS intel, Score & Generate Remediation
+	feed := intel.Load(opts.RepoPath)
 	entryPointMap := make(map[string]bool)
 	if discovery != nil {
 		for _, ep := range discovery.EntryPoints {
@@ -492,6 +579,14 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 
 	for i := range deduped {
 		f := &deduped[i]
+		if f.CVE != "" {
+			if isKEV, epss := feed.Lookup(f.CVE); isKEV || epss > 0 {
+				f.KEV = f.KEV || isKEV
+				if epss > f.EPSS {
+					f.EPSS = epss
+				}
+			}
+		}
 		if f.Exposed == nil {
 			isExposed := entryPointMap[f.File]
 			f.Exposed = &isExposed
@@ -555,35 +650,4 @@ func normalizeCategory(c string) string {
 	default:
 		return clean
 	}
-}
-
-func findToolBinary(bin string) (string, error) {
-	if p, err := exec.LookPath(bin); err == nil && p != "" {
-		return p, nil
-	}
-	exts := []string{""}
-	if filepath.Ext(bin) == "" {
-		exts = []string{".exe", ".cmd", ".bat", ""}
-	}
-	dirs := []string{"plugins", filepath.Join("..", "plugins"), filepath.Join("..", "..", "plugins")}
-	if exe, err := os.Executable(); err == nil {
-		dirs = append(dirs, filepath.Join(filepath.Dir(exe), "plugins"), filepath.Dir(exe))
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		dirs = append(dirs, filepath.Join(cwd, "plugins"))
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, "go", "bin"))
-		dirs = append(dirs, filepath.Join(home, "AppData", "Local", "Programs", "Python", "Python311", "Scripts"))
-		dirs = append(dirs, filepath.Join(home, "AppData", "Local", "Programs", "Python", "Python312", "Scripts"))
-	}
-	for _, d := range dirs {
-		for _, ext := range exts {
-			cand := filepath.Join(d, bin+ext)
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				return cand, nil
-			}
-		}
-	}
-	return "", exec.ErrNotFound
 }

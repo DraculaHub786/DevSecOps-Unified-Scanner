@@ -51,8 +51,13 @@ func (a *GitleaksAdapter) Run(ctx context.Context, repoPath string, cfg *config.
 		return nil, nil
 	}
 
+	var prebuiltFiles []string
+	if discovery != nil && len(discovery.Files) > 0 {
+		prebuiltFiles = discovery.Files
+	}
+
 	if cfg.Engine == "embedded" {
-		return a.runNativeFallback(repoPath, cfg)
+		return a.runNativeFallbackWithFiles(ctx, repoPath, cfg, prebuiltFiles)
 	}
 
 	binPath, err := adapters.FindToolBinary("gitleaks")
@@ -60,7 +65,7 @@ func (a *GitleaksAdapter) Run(ctx context.Context, repoPath string, cfg *config.
 		if cfg.Engine == "external" {
 			return nil, fmt.Errorf("gitleaks executable not found in PATH and engine is configured as 'external'")
 		}
-		return a.runNativeFallback(repoPath, cfg)
+		return a.runNativeFallbackWithFiles(ctx, repoPath, cfg, prebuiltFiles)
 	}
 
 	return a.runCLI(ctx, binPath, repoPath, cfg)
@@ -165,9 +170,14 @@ type secretRule struct {
 	Description string
 	Pattern     *regexp.Regexp
 	CWE         string
+	MinEntropy  float64 // Shannon entropy floor (bits/byte); 0 disables entropy gating
 }
 
 func (a *GitleaksAdapter) runNativeFallback(repoPath string, cfg *config.Config) ([]orchestrator.Finding, error) {
+	return a.runNativeFallbackWithFiles(context.Background(), repoPath, cfg, nil)
+}
+
+func (a *GitleaksAdapter) runNativeFallbackWithFiles(ctx context.Context, repoPath string, cfg *config.Config, prebuiltFiles []string) ([]orchestrator.Finding, error) {
 	rules := []secretRule{
 		{
 			ID:          "aws-access-key-id",
@@ -213,62 +223,90 @@ func (a *GitleaksAdapter) runNativeFallback(repoPath string, cfg *config.Config)
 			Description: "Identified hardcoded secret, API key, or credential assignment",
 			Pattern:     regexp.MustCompile(`(?i)(?:api_key|apikey|secret_token|auth_token|client_secret|db_password)\s*[:=]\s*["']([a-zA-Z0-9_\-\.\$]{12,})["']`),
 			CWE:         "CWE-798",
+			MinEntropy:  2.8,
 		},
+		{ID: "github-fine-grained-pat", Description: "Identified GitHub fine-grained token", CWE: "CWE-798",
+			Pattern: regexp.MustCompile(`github_pat_[0-9a-zA-Z_]{60,}`)},
+		{ID: "stripe-live-key", Description: "Identified Stripe live key", CWE: "CWE-798",
+			Pattern: regexp.MustCompile(`\b[sr]k_live_[0-9a-zA-Z]{20,}`)},
+		{ID: "google-api-key", Description: "Identified Google API key", CWE: "CWE-798",
+			Pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{30,}`)},
+		{ID: "password-assignment", Description: "Identified Hardcoded password", CWE: "CWE-798",
+			Pattern: regexp.MustCompile(`(?i)(?:password|passwd|pwd)["']?\s*[:=]\s*["']([^"'\s$<{]{8,})["']`)},
+		{ID: "env-secret", Description: "Identified Unquoted secret in env file", CWE: "CWE-798",
+			Pattern:    regexp.MustCompile(`^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*=([^\s#"\'$<{]{8,})`),
+			MinEntropy: 2.5},
 	}
 
-	var findings []orchestrator.Finding
-
-	err := filepath.Walk(repoPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info.IsDir() {
-			base := info.Name()
-			if base == ".git" || base == "node_modules" || base == "vendor" || base == ".sentinel" {
-				return filepath.SkipDir
+	// Build file list once (reuse DiscoveryResult.Files when provided).
+	files := prebuiltFiles
+	if len(files) == 0 {
+		_ = filepath.Walk(repoPath, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
 			}
+			if info.IsDir() {
+				base := info.Name()
+				if base == ".git" || base == "node_modules" || base == "vendor" || base == ".sentinel" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info.Size() > orchestrator.MaxScanFileSize {
+				return nil
+			}
+			rel, _ := filepath.Rel(repoPath, path)
+			files = append(files, filepath.ToSlash(rel))
 			return nil
-		}
+		})
+	}
 
-		rel, _ := filepath.Rel(repoPath, path)
-		rel = filepath.ToSlash(rel)
+	cache := orchestrator.NewFileCache(repoPath)
+	const rulesHash = "embedded-gitleaks-v2"
 
+	scanOne := func(rel string) ([]orchestrator.Finding, error) {
 		if cfg.ShouldIgnorePath(rel) {
-			return nil
+			return nil, nil
+		}
+		fullPath := filepath.Join(repoPath, filepath.FromSlash(rel))
+		content, err := os.ReadFile(fullPath)
+		if err != nil || len(content) > orchestrator.MaxScanFileSize {
+			return nil, nil
+		}
+		cacheKey := orchestrator.CacheKey(orchestrator.ScannerVersion, rulesHash, rel, content)
+		if cached, ok := cache.Get(cacheKey); ok {
+			var filtered []orchestrator.Finding
+			for _, f := range cached {
+				if !cfg.ShouldIgnoreFinding(f.ID) {
+					filtered = append(filtered, f)
+				}
+			}
+			return filtered, nil
 		}
 
-		if info.Size() > 2*1024*1024 {
-			return nil
-		}
-
-		file, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer file.Close()
-
-		scanner := bufio.NewScanner(file)
+		isEnv := strings.Contains(strings.ToLower(filepath.Base(rel)), ".env")
+		scanner := bufio.NewScanner(strings.NewReader(string(content)))
+		scanner.Buffer(make([]byte, 64*1024), orchestrator.MaxScanFileSize+1)
+		var fileFindings []orchestrator.Finding
 		lineNum := 0
 		for scanner.Scan() {
 			lineNum++
 			line := scanner.Text()
-
 			for _, r := range rules {
-				if r.Pattern.MatchString(line) {
-					sub := r.Pattern.FindStringSubmatch(line)
-					secretVal := ""
-					if len(sub) > 1 {
-						secretVal = sub[1]
-					} else if len(sub) > 0 {
-						secretVal = sub[0]
-					}
-
-					redacted := redactSecret(secretVal)
-					findingID := orchestrator.GenerateID("gitleaks", r.ID, rel, lineNum)
-					if cfg.ShouldIgnoreFinding(findingID) {
+				if r.ID == "env-secret" && !isEnv {
+					continue
+				}
+				allSubs := r.Pattern.FindAllStringSubmatch(line, -1)
+				for _, sub := range allSubs {
+					secretVal := extractSecret(sub)
+					if secretVal == "" || isLikelyPlaceholder(secretVal, line) {
 						continue
 					}
-
+					if r.MinEntropy > 0 && shannonEntropy(secretVal) < r.MinEntropy {
+						continue
+					}
+					redacted := redactSecret(secretVal)
+					findingID := orchestrator.GenerateID("gitleaks", r.ID+"|"+redacted, rel, lineNum)
 					f := orchestrator.Finding{
 						ID:          findingID,
 						Source:      "gitleaks",
@@ -288,17 +326,28 @@ func (a *GitleaksAdapter) runNativeFallback(repoPath string, cfg *config.Config)
 					}
 					f.RiskScore = orchestrator.CalculateRiskScore(&f)
 					f.FixSuggestion = orchestrator.GenerateRemediation(repoPath, &f)
-					findings = append(findings, f)
+					fileFindings = append(fileFindings, f)
 				}
 			}
 		}
-		if err := scanner.Err(); err != nil {
-			return nil
+		// Cache findings (all snippets are already redacted by redactSecret).
+		cache.Put(cacheKey, fileFindings)
+
+		var kept []orchestrator.Finding
+		for _, f := range fileFindings {
+			if !cfg.ShouldIgnoreFinding(f.ID) {
+				kept = append(kept, f)
+			}
 		}
+		return kept, nil
+	}
 
-		return nil
-	})
-
+	findings, err := orchestrator.ScanFiles(ctx, files, scanOne)
+	if cfg.Scanners.Secrets.ScanHistory && discoveryHasGit(repoPath) {
+		if histFindings, herr := scanGitHistoryNative(repoPath, cfg, rules); herr == nil {
+			findings = append(findings, histFindings...)
+		}
+	}
 	return findings, err
 }
 

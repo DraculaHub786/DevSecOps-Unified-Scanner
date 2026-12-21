@@ -63,6 +63,17 @@ type osvScanOutput struct {
 					Type  string `json:"type"`
 					Score string `json:"score"`
 				} `json:"severity"`
+				Affected []struct {
+					Package struct {
+						Name string `json:"name"`
+					} `json:"package"`
+					Ranges []struct {
+						Type   string `json:"type"`
+						Events []struct {
+							Fixed string `json:"fixed"`
+						} `json:"events"`
+					} `json:"ranges"`
+				} `json:"affected"`
 				DatabaseSpecific struct {
 					Severity string `json:"severity"`
 				} `json:"database_specific"`
@@ -297,7 +308,7 @@ func (a *OSVAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Confi
 					reachLabel = "[Reachability: imported]"
 				}
 
-				findingID := orchestrator.GenerateID("osv", cve, relFile, 1)
+				findingID := orchestrator.GenerateID("osv", cve+"|"+pkg.Package.Name+"@"+pkg.Package.Version, relFile, 1)
 				if cfg.ShouldIgnoreFinding(findingID) {
 					continue
 				}
@@ -318,6 +329,7 @@ func (a *OSVAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Confi
 					Rule:              cve,
 					Severity:          sev,
 					CVE:               cve,
+					Package:           snippet,
 					CVSS:              cvss,
 					License:           pkgLicense,
 					File:              relFile,
@@ -332,7 +344,25 @@ func (a *OSVAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Confi
 					Fingerprint:       orchestrator.GenerateFingerprint(orchestrator.CategorySCA, cve, relFile, snippet),
 				}
 				f.RiskScore = orchestrator.CalculateRiskScore(&f)
-				f.FixSuggestion = orchestrator.GenerateRemediation(repoPath, &f)
+				var fixed []string
+				for _, af := range vuln.Affected {
+					if !strings.EqualFold(af.Package.Name, pkg.Package.Name) {
+						continue
+					}
+					for _, r := range af.Ranges {
+						if strings.EqualFold(r.Type, "GIT") {
+							continue // commit hashes are not installable versions
+						}
+						for _, e := range r.Events {
+							fixed = append(fixed, e.Fixed)
+						}
+					}
+				}
+				if v := lowestFix(pkg.Package.Version, fixed); v != "" {
+					f.FixSuggestion = bumpFix(pkg.Package.Ecosystem, pkg.Package.Name, v)
+				} else {
+					f.FixSuggestion = orchestrator.GenerateRemediation(repoPath, &f)
+				}
 				findings = append(findings, f)
 			}
 		}

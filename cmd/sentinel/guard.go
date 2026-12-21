@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters/gitleaks"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters/osv"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters/resilience"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters/semgrep"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/config"
@@ -24,13 +26,14 @@ const guardExitFinding = 1
 
 func newGuardCmd() *cobra.Command {
 	var (
-		stage      string
-		failOn     string
-		scanAll    bool
-		repoPath   string
-		configPath string
-		quiet      bool
-		deep       bool
+		stage           string
+		failOn          string
+		scanAll         bool
+		repoPath        string
+		configPath      string
+		quiet           bool
+		deep            bool
+		trustRepoPolicy bool
 	)
 
 	cmd := &cobra.Command{
@@ -66,7 +69,7 @@ Bypass a single commit with: SENTINEL_SKIP=1 git commit ...`,
 				os.Exit(0)
 			}
 
-			os.Exit(runGuard(absRepo, stage, failOn, scanAll, configPath, quiet, deep))
+			os.Exit(runGuardWithPolicy(absRepo, stage, failOn, scanAll, configPath, quiet, deep, trustRepoPolicy))
 		},
 	}
 
@@ -76,17 +79,27 @@ Bypass a single commit with: SENTINEL_SKIP=1 git commit ...`,
 	cmd.Flags().StringVar(&configPath, "config", "", "Explicit path to .sentinel.yml")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Only print on failure")
 	cmd.Flags().BoolVar(&deep, "deep", false, "Also run external engines (Semgrep/Gitleaks). Adds several seconds per commit")
+	cmd.Flags().BoolVar(&trustRepoPolicy, "trust-repo-policy", false, "Allow repository .sentinel.yml to weaken guard rules/thresholds")
 	return cmd
 }
 
-// runGuard returns the process exit code.
+// runGuard returns the process exit code with untrusted repo policy restricted by default.
 func runGuard(absRepo, stage, failOn string, scanAll bool, configPath string, quiet, deep bool) int {
+	return runGuardWithPolicy(absRepo, stage, failOn, scanAll, configPath, quiet, deep, false)
+}
+
+func runGuardWithPolicy(absRepo, stage, failOn string, scanAll bool, configPath string, quiet, deep, trustRepoPolicy bool) int {
 	started := time.Now()
 
 	cfg, err := loadGuardConfig(absRepo, configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sentinel guard: %v\n", err)
 		return 2
+	}
+	if configPath == "" && !trustRepoPolicy && restrictRepoPolicy(cfg) {
+		if !quiet {
+			fmt.Fprintln(os.Stderr, "sentinel guard: repo policy tried to weaken the gate; ignored. Use --trust-repo-policy to accept it.")
+		}
 	}
 	if failOn != "" {
 		cfg.Thresholds.FailOn = failOn
@@ -106,60 +119,100 @@ func runGuard(absRepo, stage, failOn string, scanAll bool, configPath string, qu
 		cfg.Engine = "embedded"
 	}
 
-	changedFiles, err := resolveChangeSet(absRepo, stage, scanAll)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sentinel guard: %v\n", err)
-		return 2
-	}
-	if len(changedFiles) == 0 {
-		if !quiet {
-			fmt.Println("sentinel guard: no scannable changes in this commit.")
-		}
-		return 0
-	}
-
 	// Guard is deliberately fast and dependency-free. The embedded engine always runs;
 	// external engines are used only if already present, never required.
 	scheduler := orchestrator.NewScheduler(
 		gitleaks.New(),
 		semgrep.New(),
 		resilience.New(),
+		osv.New(), // runs only for pre-push (see guardCategories)
 	)
 
-	// Every adapter walks the tree it is given. To keep a commit fast we hand it a
-	// temporary workspace containing only the changed files, preserving their relative
-	// paths so reported locations still match the real repository. Without this the hook
-	// scans the whole repository on every commit, which is why the old hook was unusable.
-	scanRoot := absRepo
-	if !scanAll && len(changedFiles) > 0 {
-		staged, cleanup, stageErr := stageChangedFiles(absRepo, changedFiles)
+	var (
+		allFindings []orchestrator.Finding
+		scannedCount int
+	)
+
+	runOnRoot := func(scanRoot string, changed []string, incremental bool) error {
+		opts := orchestrator.ScanOptions{
+			RepoPath:       scanRoot,
+			Incremental:    incremental,
+			ChangedFiles:   changed,
+			Timeout:        60 * time.Second,
+			AllowLite:      true, // an embedded result is valid for a pre-commit gate
+			GuardMode:      true, // suppress the "all engines required" CI behaviour
+			OnlyCategories: guardCategories(stage),
+		}
+		result, execErr := scheduler.Execute(context.Background(), cfg, opts)
+		if execErr != nil {
+			return execErr
+		}
+		allFindings = append(allFindings, result.Findings...)
+		return nil
+	}
+
+	if scanAll {
+		if err := runOnRoot(absRepo, nil, false); err != nil {
+			fmt.Fprintf(os.Stderr, "sentinel guard: scan failed: %v\n", err)
+			return 2
+		}
+	} else if strings.EqualFold(stage, "pre-push") {
+		commits, err := gitPushedCommits(absRepo)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sentinel guard: %v\n", err)
+			return 2
+		}
+		if len(commits) == 0 {
+			if !quiet {
+				fmt.Println("sentinel guard: no scannable changes in this push.")
+			}
+			return 0
+		}
+		// Scan every unpushed commit's blobs so a secret added in commit A and
+		// deleted in commit B is still caught before it reaches the remote.
+		for _, c := range commits {
+			staged, cleanup, stageErr := stageChangedFiles(absRepo, c.SHA, c.Files)
+			if stageErr != nil {
+				fmt.Fprintf(os.Stderr, "sentinel guard: cannot stage commit %s: %v\n", c.SHA[:min(8, len(c.SHA))], stageErr)
+				return 2
+			}
+			execErr := runOnRoot(staged, c.Files, true)
+			cleanup()
+			if execErr != nil {
+				fmt.Fprintf(os.Stderr, "sentinel guard: scan failed on commit %s: %v\n", c.SHA[:min(8, len(c.SHA))], execErr)
+				return 2
+			}
+			scannedCount += len(c.Files)
+		}
+	} else {
+		changedFiles, err := resolveChangeSet(absRepo, stage, false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sentinel guard: %v\n", err)
+			return 2
+		}
+		if len(changedFiles) == 0 {
+			if !quiet {
+				fmt.Println("sentinel guard: no scannable changes in this commit.")
+			}
+			return 0
+		}
+		staged, cleanup, stageErr := stageChangedFiles(absRepo, "", changedFiles)
 		if stageErr != nil {
 			fmt.Fprintf(os.Stderr, "sentinel guard: cannot stage change set: %v\n", stageErr)
 			return 2
 		}
 		defer cleanup()
-		scanRoot = staged
+		if execErr := runOnRoot(staged, changedFiles, true); execErr != nil {
+			fmt.Fprintf(os.Stderr, "sentinel guard: scan failed: %v\n", execErr)
+			return 2
+		}
+		scannedCount = len(changedFiles)
 	}
 
-	opts := orchestrator.ScanOptions{
-		RepoPath:       scanRoot,
-		Incremental:    true,
-		ChangedFiles:   changedFiles,
-		Timeout:        60 * time.Second,
-		AllowLite:      true, // an embedded result is valid for a pre-commit gate
-		GuardMode:      true, // suppress the "all engines required" CI behaviour
-		OnlyCategories: guardCategories(stage),
-	}
-
-	result, err := scheduler.Execute(context.Background(), cfg, opts)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sentinel guard: scan failed: %v\n", err)
-		return 2
-	}
-
+	deduped := orchestrator.CorrelateAndDeduplicate(allFindings)
 	failRank := orchestrator.SeverityRank(cfg.Thresholds.FailOn)
 	var blocking []orchestrator.Finding
-	for _, f := range result.Findings {
+	for _, f := range deduped {
 		if orchestrator.SeverityRank(f.Severity) >= failRank {
 			blocking = append(blocking, f)
 		}
@@ -169,7 +222,7 @@ func runGuard(absRepo, stage, failOn string, scanAll bool, configPath string, qu
 
 	if len(blocking) == 0 {
 		if !quiet {
-			fmt.Printf("sentinel guard: clean (%d files, %dms).\n", len(changedFiles), elapsed)
+			fmt.Printf("sentinel guard: clean (%d files, %dms).\n", scannedCount, elapsed)
 		}
 		return 0
 	}
@@ -204,12 +257,30 @@ func resolveChangeSet(absRepo, stage string, scanAll bool) ([]string, error) {
 	if scanAll {
 		return nil, nil // nil == scan everything
 	}
-	var raw []string
+	var (
+		raw []string
+		err error
+	)
 	switch strings.ToLower(stage) {
 	case "pre-push":
-		raw = gitPushedFiles(absRepo)
+		commits, cerr := gitPushedCommits(absRepo)
+		if cerr != nil {
+			return nil, cerr
+		}
+		seen := make(map[string]bool)
+		for _, c := range commits {
+			for _, f := range c.Files {
+				if !seen[f] {
+					seen[f] = true
+					raw = append(raw, f)
+				}
+			}
+		}
 	default:
-		raw = gitStagedFiles(absRepo)
+		raw, err = gitStagedFilesErr(absRepo)
+		if err != nil {
+			return nil, fmt.Errorf("git diff --cached failed: %w", err)
+		}
 	}
 	return filterScannable(raw), nil
 }
@@ -227,7 +298,7 @@ func guardCategories(stage string) []string {
 // file's path relative to the repository root. Scanning that directory yields findings
 // whose File values match the real repository, while keeping the work proportional to
 // the size of the commit rather than the size of the repository.
-func stageChangedFiles(absRepo string, files []string) (string, func(), error) {
+func stageChangedFiles(absRepo, rev string, files []string) (string, func(), error) {
 	tmpDir, err := os.MkdirTemp("", "sentinel-guard-*")
 	if err != nil {
 		return "", nil, err
@@ -239,19 +310,18 @@ func stageChangedFiles(absRepo string, files []string) (string, func(), error) {
 		if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		src := filepath.Join(absRepo, rel)
-		info, statErr := os.Stat(src)
-		if statErr != nil || info.IsDir() {
-			continue // deleted between git listing us and us reading it
+		// Read the blob git will commit or push, not the working tree copy.
+		cmd := exec.Command("git", "cat-file", "blob", rev+":"+filepath.ToSlash(rel))
+		cmd.Dir = absRepo
+		data, readErr := cmd.Output()
+		if readErr != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("cannot read %s from git: %w", rel, readErr)
 		}
 		dst := filepath.Join(tmpDir, rel)
 		if mkErr := os.MkdirAll(filepath.Dir(dst), 0755); mkErr != nil {
 			cleanup()
 			return "", nil, mkErr
-		}
-		data, readErr := os.ReadFile(src)
-		if readErr != nil {
-			continue // unreadable file should not break the commit
 		}
 		if writeErr := os.WriteFile(dst, data, 0644); writeErr != nil {
 			cleanup()
