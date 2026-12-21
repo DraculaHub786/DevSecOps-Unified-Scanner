@@ -69,6 +69,7 @@ Run "sentinel help" followed by a command name for that command's flags.`,
 	rootCmd.AddCommand(newInstallHooksCmd())
 	rootCmd.AddCommand(newGuardCmd())
 	rootCmd.AddCommand(newVersionCmd())
+	rootCmd.AddCommand(newIntelCmd())
 
 	// V4 Phase 3 commands
 	rootCmd.AddCommand(newInitCmd())

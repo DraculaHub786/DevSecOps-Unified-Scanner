@@ -62,3 +62,19 @@ function testJS(req, res, db, input) {
   // ruleid: org-js-ssti-ejs
   ejs.render(input, {});
 }
+
+// Per-route rate limiting
+function routesWithoutGlobalLimiter(app, loginLimiter, login) {
+  // ruleid: org-js-route-missing-rate-limit
+  app.post("/login", login);
+  // ok: org-js-route-missing-rate-limit
+  app.post("/login2", loginLimiter, login);
+}
+
+function routesBeforeAndAfterGlobalLimiter(app, save) {
+  // ruleid: org-js-route-missing-rate-limit
+  app.put("/early", save);
+  app.use(rateLimit({ max: 10 }));
+  // ok: org-js-route-missing-rate-limit
+  app.put("/late", save);
+}

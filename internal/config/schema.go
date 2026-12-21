@@ -2,7 +2,9 @@ package config
 
 // Config represents the top-level configuration loaded from .sentinel.yml.
 type Config struct {
-	ConfigDir  string          `yaml:"-"`
+	ConfigDir string `yaml:"-"`
+	// TrustRepo is set by --trust-repo-policy only, never by a config file.
+	TrustRepo  bool            `yaml:"-"`
 	Version    int             `yaml:"version"`
 	Engine     string          `yaml:"engine"` // auto | external | embedded
 	Offline    bool            `yaml:"offline,omitempty"`

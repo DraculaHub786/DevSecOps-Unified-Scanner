@@ -56,3 +56,17 @@ def test_py(cursor, user_input):
     # ok: org-jwt-none-algorithm-python
     jwt.decode(token, key, algorithms=["HS256"])
 
+
+
+# Per-route rate limiting
+# ruleid: org-python-route-missing-rate-limit
+@app.route("/login", methods=["POST"])
+def login_unlimited():
+    pass
+
+
+# ok: org-python-route-missing-rate-limit
+@app.route("/login2", methods=["POST"])
+@limiter.limit("5/minute")
+def login_limited():
+    pass

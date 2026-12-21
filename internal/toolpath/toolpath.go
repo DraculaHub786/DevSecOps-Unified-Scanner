@@ -2,6 +2,7 @@
 package toolpath
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,4 +40,17 @@ func Find(bin string) (string, error) {
 		}
 	}
 	return "", exec.ErrNotFound
+}
+
+type workDirKey struct{}
+
+// WithWorkDir sets the working directory for engines started with ctx.
+func WithWorkDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, workDirKey{}, dir)
+}
+
+// WorkDir returns the directory set by WithWorkDir.
+func WorkDir(ctx context.Context) (string, bool) {
+	dir, ok := ctx.Value(workDirKey{}).(string)
+	return dir, ok
 }

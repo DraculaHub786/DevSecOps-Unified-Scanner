@@ -48,11 +48,26 @@ func Load(repoPath string) *Feed {
 	for k, v := range embeddedKEV {
 		f.kev[k] = v
 	}
-	if repoPath == "" {
-		return f
+	if dir, err := Dir(); err == nil {
+		f.merge(dir)
 	}
+	if repoPath != "" {
+		f.merge(filepath.Join(repoPath, ".sentinel", "intel"))
+	}
+	return f
+}
 
-	kevPath := filepath.Join(repoPath, ".sentinel", "intel", "kev.json")
+// Dir is the per-user feed directory written by "sentinel intel sync".
+func Dir() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "sentinel", "intel"), nil
+}
+
+func (f *Feed) merge(dir string) {
+	kevPath := filepath.Join(dir, "kev.json")
 	if data, err := os.ReadFile(kevPath); err == nil {
 		// Support either CISA's {"vulnerabilities":[{"cveID":"..."}]} or a plain string slice.
 		var cisa struct {
@@ -78,7 +93,7 @@ func Load(repoPath string) *Feed {
 		}
 	}
 
-	epssPath := filepath.Join(repoPath, ".sentinel", "intel", "epss.json")
+	epssPath := filepath.Join(dir, "epss.json")
 	if data, err := os.ReadFile(epssPath); err == nil {
 		var scores map[string]float64
 		if json.Unmarshal(data, &scores) == nil {
@@ -87,7 +102,6 @@ func Load(repoPath string) *Feed {
 			}
 		}
 	}
-	return f
 }
 
 // Lookup returns (isKEV, epssScore) for the given CVE identifier.

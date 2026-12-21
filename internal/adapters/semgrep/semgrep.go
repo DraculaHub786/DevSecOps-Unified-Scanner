@@ -291,6 +291,9 @@ var vendoredRulesPrefix = regexp.MustCompile(`^(?:\.?sentinel\.rules\.)+`)
 func (a *SemgrepAdapter) runCLI(ctx context.Context, binPath, repoPath string, cfg *config.Config) ([]orchestrator.Finding, error) {
 	// --disable-version-check stops Semgrep phoning home (and stalling when offline).
 	args := []string{"scan", "--json", "--quiet", "--metrics=off", "--disable-version-check"}
+	if !cfg.TrustRepo {
+		args = append(args, "--disable-nosem")
+	}
 
 	ruleTarget, cleanupRules, err := resolveRulesConfig(repoPath, cfg)
 	if err != nil {

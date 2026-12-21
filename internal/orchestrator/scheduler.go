@@ -13,6 +13,7 @@ import (
 
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/config"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/intel"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/sandbox"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/toolpath"
 )
 
@@ -313,6 +314,20 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		degradedEngines = make(map[string]bool)
 	)
 
+	scanRoot := opts.RepoPath
+	if cfg != nil && !cfg.TrustRepo {
+		root, hidden, cleanup, err := sandbox.Prepare(opts.RepoPath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot isolate untrusted engine config: %w", err)
+		}
+		defer cleanup()
+		if len(hidden) > 0 {
+			scanRoot = root
+			scanCtx = toolpath.WithWorkDir(scanCtx, root)
+			warnings = append(warnings, "ignored untrusted engine config: "+strings.Join(hidden, ", "))
+		}
+	}
+
 	for _, adapter := range applicable {
 		wg.Add(1)
 		go func(ad ScannerRunner) {
@@ -340,7 +355,7 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 				opts.OnProgress("engine_start", ad.Name())
 			}
 
-			res, err := ad.Run(adCtx, opts.RepoPath, cfg, discovery)
+			res, err := ad.Run(adCtx, scanRoot, cfg, discovery)
 			if opts.OnProgress != nil {
 				opts.OnProgress("engine_done", fmt.Sprintf("%s (%d findings)", ad.Name(), len(res)))
 			}
@@ -569,7 +584,11 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 	}
 
 	// 5. Enrich with local KEV/EPSS intel, Score & Generate Remediation
-	feed := intel.Load(opts.RepoPath)
+	intelRepo := ""
+	if cfg != nil && cfg.TrustRepo {
+		intelRepo = opts.RepoPath
+	}
+	feed := intel.Load(intelRepo)
 	entryPointMap := make(map[string]bool)
 	if discovery != nil {
 		for _, ep := range discovery.EntryPoints {

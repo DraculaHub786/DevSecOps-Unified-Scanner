@@ -1,0 +1,52 @@
+rules:
+  - id: org-js-route-missing-rate-limit
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "Route has no rate limiter. Pass one to this route, or register it first with app.use(limiter)."
+    metadata:
+      cwe: "CWE-770"
+      owasp: "A04:2021-Insecure Design"
+      category: resilience
+      confidence: MEDIUM
+    patterns:
+      - pattern-either:
+          - pattern: $APP.$METHOD($PATH, $HANDLER)
+          - pattern: $APP.$METHOD($PATH, $A, $HANDLER)
+      - metavariable-regex:
+          metavariable: $APP
+          regex: ^(app|router)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(post|put|patch|delete)$
+      - pattern-not: $APP.$METHOD($PATH, <... $LIMITER ...>, $HANDLER)
+      - pattern-not-inside: |
+          $APP.use(<... rateLimit(...) ...>);
+          ...
+      - pattern-not-inside: |
+          $LIM = rateLimit(...);
+          ...
+          $APP.use($LIM);
+          ...
+  - id: org-python-route-missing-rate-limit
+    languages: [python]
+    severity: WARNING
+    message: "Route that changes state has no rate limit. Add @limiter.limit to it."
+    metadata:
+      cwe: "CWE-770"
+      owasp: "A04:2021-Insecure Design"
+      category: resilience
+      confidence: MEDIUM
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$APP.route($PATH, methods=$M)
+              def $F(...):
+                ...
+          - pattern: |
+              @$APP.post($PATH)
+              def $F(...):
+                ...
+      - pattern-not: |
+          @$LIMITER.limit(...)
+          def $F(...):
+            ...

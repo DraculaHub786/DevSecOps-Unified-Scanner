@@ -185,6 +185,8 @@ func runScanInternal(
 		}
 	}
 
+	cfg.TrustRepo = trustRepoPolicy
+
 	if offline {
 		cfg.Offline = true
 	}

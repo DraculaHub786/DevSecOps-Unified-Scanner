@@ -19,14 +19,20 @@ type FileCache struct {
 	mu      sync.Mutex
 }
 
-// NewFileCache opens a cache under <repoPath>/.sentinel/cache. Set SENTINEL_NO_CACHE=1
+// NewFileCache opens the per-user findings cache. Set SENTINEL_NO_CACHE=1
 // to disable caching.
 func NewFileCache(repoPath string) *FileCache {
 	if os.Getenv("SENTINEL_NO_CACHE") != "" || repoPath == "" {
 		return &FileCache{enabled: false}
 	}
+	// Never read the cache from the scanned repository: a committed entry could
+	// report a file holding secrets as clean.
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return &FileCache{enabled: false}
+	}
 	return &FileCache{
-		dir:     filepath.Join(repoPath, ".sentinel", "cache"),
+		dir:     filepath.Join(base, "sentinel", "findings"),
 		enabled: true,
 	}
 }
@@ -79,8 +85,8 @@ func (c *FileCache) Put(key string, findings []Finding) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := filepath.Join(c.dir, key[:2], key+".json")
-	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return
 	}
-	_ = os.WriteFile(p, data, 0644)
+	_ = os.WriteFile(p, data, 0600)
 }

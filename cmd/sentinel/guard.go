@@ -101,6 +101,8 @@ func runGuardWithPolicy(absRepo, stage, failOn string, scanAll bool, configPath 
 			fmt.Fprintln(os.Stderr, "sentinel guard: repo policy tried to weaken the gate; ignored. Use --trust-repo-policy to accept it.")
 		}
 	}
+	cfg.TrustRepo = trustRepoPolicy
+
 	if failOn != "" {
 		cfg.Thresholds.FailOn = failOn
 	}
@@ -129,7 +131,7 @@ func runGuardWithPolicy(absRepo, stage, failOn string, scanAll bool, configPath 
 	)
 
 	var (
-		allFindings []orchestrator.Finding
+		allFindings  []orchestrator.Finding
 		scannedCount int
 	)
 

@@ -88,6 +88,9 @@ func (a *GitleaksAdapter) runCLI(ctx context.Context, binPath, repoPath string, 
 		"--redact",
 		"--exit-code", "0",
 	}
+	if !cfg.TrustRepo {
+		args = append(args, "--ignore-gitleaks-allow")
+	}
 
 	if !cfg.Scanners.Secrets.ScanHistory || !discoveryHasGit(repoPath) {
 		args = append(args, "--no-git")
@@ -262,7 +265,8 @@ func (a *GitleaksAdapter) runNativeFallbackWithFiles(ctx context.Context, repoPa
 	}
 
 	cache := orchestrator.NewFileCache(repoPath)
-	const rulesHash = "embedded-gitleaks-v2"
+	_, generatedHash := loadGenerated()
+	rulesHash := "embedded-gitleaks-v3-" + generatedHash
 
 	scanOne := func(rel string) ([]orchestrator.Finding, error) {
 		if cfg.ShouldIgnorePath(rel) {
@@ -329,6 +333,35 @@ func (a *GitleaksAdapter) runNativeFallbackWithFiles(ctx context.Context, repoPa
 					fileFindings = append(fileFindings, f)
 				}
 			}
+			// Generated rules add coverage where the hand-written ones found nothing.
+			if len(fileFindings) == 0 || fileFindings[len(fileFindings)-1].LineStart != lineNum {
+				for _, h := range matchGenerated(rel, line) {
+					if isLikelyPlaceholder(h.secret, line) {
+						continue
+					}
+					redacted := redactSecret(h.secret)
+					f := orchestrator.Finding{
+						ID:          orchestrator.GenerateID("gitleaks", h.rule.ID+"|"+redacted, rel, lineNum),
+						Source:      "gitleaks",
+						Engine:      orchestrator.EngineEmbedded,
+						Category:    orchestrator.CategorySecret,
+						Rule:        h.rule.ID,
+						Severity:    orchestrator.SeverityCritical,
+						CWE:         "CWE-798",
+						OWASP:       "A07:2021-Identification and Authentication Failures",
+						File:        rel,
+						LineStart:   lineNum,
+						LineEnd:     lineNum,
+						Message:     fmt.Sprintf("%s (Redacted: %s)", h.rule.Description, redacted),
+						Snippet:     redacted,
+						FirstSeen:   time.Now().UTC(),
+						Fingerprint: orchestrator.GenerateFingerprint(orchestrator.CategorySecret, h.rule.ID, rel, redacted),
+					}
+					f.RiskScore = orchestrator.CalculateRiskScore(&f)
+					f.FixSuggestion = orchestrator.GenerateRemediation(repoPath, &f)
+					fileFindings = append(fileFindings, f)
+				}
+			}
 		}
 		// Cache findings (all snippets are already redacted by redactSecret).
 		cache.Put(cacheKey, fileFindings)
@@ -357,5 +390,5 @@ func redactSecret(secret string) string {
 
 func discoveryHasGit(repoPath string) bool {
 	fi, err := os.Stat(filepath.Join(repoPath, ".git"))
-	return err == nil && fi.IsDir()
+	return err == nil && (fi.IsDir() || fi.Mode().IsRegular())
 }

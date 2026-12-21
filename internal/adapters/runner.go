@@ -25,6 +25,10 @@ func RunTool(ctx context.Context, bin string, args ...string) (*ToolResult, erro
 	var out, errb bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdout, cmd.Stderr = &out, &errb
+	// Engines also read control files from the working directory.
+	if dir, ok := toolpath.WorkDir(ctx); ok {
+		cmd.Dir = dir
+	}
 
 	runErr := cmd.Run()
 	res := &ToolResult{
