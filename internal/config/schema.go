@@ -29,6 +29,10 @@ type SASTConfig struct {
 	Ruleset    string   `yaml:"ruleset"`
 	ExtraRules []string `yaml:"extra_rules"`
 	Packs      []string `yaml:"packs"`
+	// UseRegistry fetches the live "p/default" registry ruleset. Off by default:
+	// registry rules are not version-addressable, so an implicit fetch made two
+	// scans of the same commit return different finding counts.
+	UseRegistry bool `yaml:"use_registry"`
 }
 
 // SecretsConfig options for Gitleaks.
@@ -41,6 +45,10 @@ type SecretsConfig struct {
 type SCAConfig struct {
 	Enabled       bool     `yaml:"enabled"`
 	FailOnLicense []string `yaml:"fail_on_license"`
+	// RefreshDB downloads a fresh vulnerability database before scanning. Off by
+	// default so two scans of the same commit see the same advisories; enable it on
+	// a schedule (or pass --refresh-db) when you want newly published advisories.
+	RefreshDB bool `yaml:"refresh_db"`
 }
 
 // IaCConfig options for Trivy / infrastructure as code.

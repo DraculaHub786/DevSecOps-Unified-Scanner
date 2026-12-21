@@ -5,6 +5,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/orchestrator"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/report"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/ui"
 )
 
@@ -16,6 +18,8 @@ var (
 
 func main() {
 	ui.SetVersion(version)
+	report.ToolVersion = version
+	orchestrator.ScannerVersion = version
 
 	// The banner is drawn by the ui package rather than written into Long, because
 	// Long is a static string cobra prints verbatim: it cannot colour, cannot adapt

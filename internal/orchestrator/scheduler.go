@@ -71,6 +71,73 @@ type ScanResult struct {
 	Warnings   []string          `json:"warnings"`
 	Summary    SeveritySummary   `json:"summary"`
 	Coverage   []CoverageLine    `json:"coverage,omitempty"`
+	// Basis records the inputs the scan actually used (ruleset, packs, DB freshness,
+	// offline flag). Without it, two reports that disagree cannot be explained.
+	Basis *ScanBasis `json:"basis,omitempty"`
+}
+
+// ScannerVersion is filled in by main from the shared build version.
+var ScannerVersion = "dev"
+
+// ScanBasis is the reproducibility record for one scan run (2.2).
+type ScanBasis struct {
+	SentinelVersion string   `json:"sentinel_version" go:"sentinel_version"`
+	Offline         bool     `json:"offline"`
+	EngineSetting   string   `json:"engine_setting,omitempty"` // auto | external | embedded
+	SASTRules       []string `json:"sast_rules,omitempty"`     // bundled | vendored:<file> | <ruleset> | live-registry
+	SASTPacks       []string `json:"sast_packs,omitempty"`
+	SCARefreshDB    bool     `json:"sca_refresh_db"`
+}
+
+// buildBasis derives the scan basis from the effective configuration.
+func buildBasis(cfg *config.Config, repoPath string) *ScanBasis {
+	b := &ScanBasis{
+		SentinelVersion: ScannerVersion,
+		SCARefreshDB:    false,
+		EngineSetting:   "auto",
+	}
+	if cfg == nil {
+		return b
+	}
+	b.Offline = cfg.Offline
+	if cfg.Engine != "" {
+		b.EngineSetting = cfg.Engine
+	}
+	b.SCARefreshDB = cfg.Scanners.SCA.RefreshDB
+
+	rs := strings.TrimSpace(cfg.Scanners.SAST.Ruleset)
+	if rs == "" || rs == "auto" {
+		b.SASTRules = append(b.SASTRules, "bundled")
+	} else {
+		b.SASTRules = append(b.SASTRules, rs)
+	}
+	if cfg.Scanners.SAST.UseRegistry && !cfg.Offline {
+		b.SASTRules = append(b.SASTRules, "live-registry")
+	}
+	for _, pack := range cfg.Scanners.SAST.Packs {
+		pack = strings.TrimSpace(pack)
+		if pack == "" {
+			continue
+		}
+		kind := "registry:" + pack
+		candidates := []string{pack}
+		if !filepath.IsAbs(pack) {
+			if cfg.ConfigDir != "" {
+				candidates = append(candidates, filepath.Join(cfg.ConfigDir, pack))
+			}
+			if repoPath != "" {
+				candidates = append(candidates, filepath.Join(repoPath, pack))
+			}
+		}
+		for _, c := range candidates {
+			if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+				kind = "vendored:" + pack
+				break
+			}
+		}
+		b.SASTPacks = append(b.SASTPacks, kind)
+	}
+	return b
 }
 
 // SeveritySummary counts findings per severity bracket.
@@ -81,6 +148,61 @@ type SeveritySummary struct {
 	Medium   int `json:"medium"`
 	Low      int `json:"low"`
 	Info     int `json:"info"`
+}
+
+// Summarize recounts severities for an arbitrary finding slice. Callers use it after
+// any filter (baseline, incremental, --all merge) so the reported total can never
+// disagree with the list that follows it.
+func Summarize(findings []Finding) SeveritySummary {
+	s := SeveritySummary{Total: len(findings)}
+	for i := range findings {
+		switch strings.ToLower(findings[i].Severity) {
+		case SeverityCritical:
+			s.Critical++
+		case SeverityHigh:
+			s.High++
+		case SeverityMedium:
+			s.Medium++
+		case SeverityLow:
+			s.Low++
+		case SeverityInfo:
+			s.Info++
+		}
+	}
+	return s
+}
+
+// filterToChangedFiles keeps findings whose file is part of the change set. Resilience
+// findings are repo-level posture checks with a synthetic file name, so they are kept.
+func filterToChangedFiles(findings []Finding, changed []string) []Finding {
+	changedSet := make(map[string]struct{}, len(changed))
+	for _, raw := range changed {
+		c := filepath.ToSlash(strings.TrimSpace(raw))
+		c = strings.TrimPrefix(c, "./")
+		if c != "" {
+			changedSet[c] = struct{}{}
+		}
+	}
+
+	kept := make([]Finding, 0, len(findings))
+	for _, f := range findings {
+		if f.Category == CategoryResilience {
+			kept = append(kept, f)
+			continue
+		}
+		file := filepath.ToSlash(strings.TrimPrefix(f.File, "./"))
+		if _, ok := changedSet[file]; ok {
+			kept = append(kept, f)
+			continue
+		}
+		for c := range changedSet {
+			if strings.HasSuffix(c, "/"+file) {
+				kept = append(kept, f)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 // Scheduler coordinates parallel execution of scanner adapters.
@@ -353,8 +475,14 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 	}
 	deduped := CorrelateAndDeduplicate(allFindings)
 
+	// 4b. Incremental mode: keep only findings inside the caller's change set.
+	// ScanOptions.ChangedFiles was populated by scan/guard/agent and never read here,
+	// so --changed-only, --since and --quick silently scanned the whole repository.
+	if opts.Incremental && len(opts.ChangedFiles) > 0 {
+		deduped = filterToChangedFiles(deduped, opts.ChangedFiles)
+	}
+
 	// 5. Score & Generate Remediation
-	summary := SeveritySummary{}
 	entryPointMap := make(map[string]bool)
 	if discovery != nil {
 		for _, ep := range discovery.EntryPoints {
@@ -372,34 +500,11 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		if f.FixSuggestion == nil {
 			f.FixSuggestion = GenerateRemediation(opts.RepoPath, f)
 		}
-
-		summary.Total++
-		switch f.Severity {
-		case SeverityCritical:
-			summary.Critical++
-		case SeverityHigh:
-			summary.High++
-		case SeverityMedium:
-			summary.Medium++
-		case SeverityLow:
-			summary.Low++
-		case SeverityInfo:
-			summary.Info++
-		}
 	}
+	summary := Summarize(deduped)
 
-	// 6. Stable ordering: severity rank descending, file ascending, line ascending
-	sort.SliceStable(deduped, func(i, j int) bool {
-		rI := SeverityRank(deduped[i].Severity)
-		rJ := SeverityRank(deduped[j].Severity)
-		if rI != rJ {
-			return rI > rJ
-		}
-		if deduped[i].File != deduped[j].File {
-			return deduped[i].File < deduped[j].File
-		}
-		return deduped[i].LineStart < deduped[j].LineStart
-	})
+	// 6. Stable total ordering (severity desc, file, line, rule, category, id).
+	SortFindings(deduped)
 
 	finished := time.Now().UTC()
 
@@ -436,6 +541,7 @@ func (s *Scheduler) Execute(ctx context.Context, cfg *config.Config, opts ScanOp
 		Warnings:   warnings,
 		Summary:    summary,
 		Coverage:   coverageList,
+		Basis:      buildBasis(cfg, opts.RepoPath),
 	}, nil
 }
 

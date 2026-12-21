@@ -40,6 +40,7 @@ func newRulesCmd() *cobra.Command {
 	}
 
 	rulesCmd.AddCommand(newRulesTestCmd())
+	rulesCmd.AddCommand(newRulesSyncCmd())
 	return rulesCmd
 }
 

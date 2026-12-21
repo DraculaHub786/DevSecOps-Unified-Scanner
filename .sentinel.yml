@@ -8,6 +8,12 @@ scanners:
     # List only *additional* org-specific rule files here; repeating a bundled
     # pack causes every rule to be evaluated twice (B-01).
     extra_rules: []
+    # Registry packs are fetched live and change without warning, so they are not
+    # used implicitly. `sentinel rules sync p/default` vendors the pack into
+    # .sentinel/rules/ with a sha256 manifest; point packs at that local file for
+    # broad coverage that is identical on every run (and works offline).
+    packs:
+      - ".sentinel/rules/default.json"
   secrets:
     enabled: true
     scan_history: false

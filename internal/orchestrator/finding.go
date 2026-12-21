@@ -119,3 +119,40 @@ func RedactSecret(secret string) string {
 	suffix := secret[len(secret)-3:]
 	return fmt.Sprintf("%s%s%s", prefix, strings.Repeat("*", len(secret)-6), suffix)
 }
+
+// CarryForwardFirstSeen keeps the original detection timestamp for findings that were
+// already present in the previous scan. Without it every finding is "first seen now"
+// on every run, which makes report diffing useless (R-7).
+func CarryForwardFirstSeen(current, prior []Finding) {
+	if len(current) == 0 || len(prior) == 0 {
+		return
+	}
+	byFingerprint := make(map[string]time.Time, len(prior))
+	byID := make(map[string]time.Time, len(prior))
+	for i := range prior {
+		p := &prior[i]
+		if p.FirstSeen.IsZero() {
+			continue
+		}
+		if p.Fingerprint != "" {
+			if _, exists := byFingerprint[p.Fingerprint]; !exists {
+				byFingerprint[p.Fingerprint] = p.FirstSeen
+			}
+		}
+		if p.ID != "" {
+			if _, exists := byID[p.ID]; !exists {
+				byID[p.ID] = p.FirstSeen
+			}
+		}
+	}
+	for i := range current {
+		c := &current[i]
+		if ts, ok := byFingerprint[c.Fingerprint]; ok {
+			c.FirstSeen = ts
+			continue
+		}
+		if ts, ok := byID[c.ID]; ok {
+			c.FirstSeen = ts
+		}
+	}
+}

@@ -56,7 +56,7 @@ var Phosphor = Theme{
 	Muted:       "\033[38;5;35m",  // mid green
 	Dark:        "\033[38;5;22m",  // deep green
 	Cyan:        "\033[38;5;44m",
-	CyanBright:  "\033[38;5;51m",  // electric cyan
+	CyanBright:  "\033[38;5;51m", // electric cyan
 	Amber:       "\033[38;5;214m",
 	AmberBright: "\033[38;5;220m",
 	Red:         "\033[38;5;203m",

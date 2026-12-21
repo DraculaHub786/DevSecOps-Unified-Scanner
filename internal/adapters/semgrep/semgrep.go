@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters"
+	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/adapters/astgrep"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/config"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/orchestrator"
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/rules"
@@ -35,7 +36,7 @@ func (a *SemgrepAdapter) Name() string {
 // LitePatternCount is the number of hand-written regex rules in the embedded
 // fallback engine. It is exported so coverage reporting can state honestly how
 // narrow lite mode is instead of implying full SAST coverage (P-06).
-const LitePatternCount = 15
+const LitePatternCount = 29
 
 func (a *SemgrepAdapter) Category() string {
 	return orchestrator.CategorySAST
@@ -91,10 +92,25 @@ func (a *SemgrepAdapter) Run(ctx context.Context, repoPath string, cfg *config.C
 		if cfg.Engine == "external" {
 			return nil, fmt.Errorf("semgrep executable not found in PATH and engine is configured as 'external'")
 		}
-		return a.runNativeFallback(repoPath, cfg)
+		return a.runStructuralFallback(ctx, repoPath, cfg)
 	}
 
 	return a.runCLI(ctx, binPath, repoPath, cfg)
+}
+
+// runStructuralFallback prefers ast-grep (Rust/tree-sitter, AST-aware) when Semgrep is
+// not installed, and only then the embedded regex subset. ast-grep failing for any reason
+// (missing rule support, unsupported language, bad exit) must never break the category,
+// so it falls through to the regex engine.
+func (a *SemgrepAdapter) runStructuralFallback(ctx context.Context, repoPath string, cfg *config.Config) ([]orchestrator.Finding, error) {
+	if astgrep.Available() {
+		if findings, err := astgrep.Scan(ctx, repoPath, cfg); err == nil {
+			return findings, nil
+		} else {
+			fmt.Fprintf(os.Stderr, "semgrep: ast-grep unavailable for this run (%v), using embedded regex rules\n", err)
+		}
+	}
+	return a.runNativeFallback(repoPath, cfg)
 }
 
 // resolveRulesConfig returns the Semgrep config to use. Sentinel's bundled rules are
@@ -258,14 +274,19 @@ func normalizeRuleID(id string) string {
 			return known
 		}
 	}
-	// Unknown (e.g. registry pack) rule: keep the ID intact, but still drop the
-	// volatile extraction-directory prefix so fingerprints remain stable.
-	return tempRulesPrefix.ReplaceAllString(id, "")
+	// Unknown (e.g. registry pack) rule: drop the directory qualifier Semgrep added
+	// so the ID is the pack's own rule ID and stays stable between runs.
+	id = tempRulesPrefix.ReplaceAllString(id, "")
+	return vendoredRulesPrefix.ReplaceAllString(id, "")
 }
 
 // tempRulesPrefix matches the volatile extraction directory Semgrep prepends to rule
 // IDs when the rules were loaded from a generated temp directory.
 var tempRulesPrefix = regexp.MustCompile(`^.*sentinel-rules-\d+\.`)
+
+// vendoredRulesPrefix matches the qualifier Semgrep adds when a rule comes from the
+// vendored pack at .sentinel/rules/*.json ("sentinel.rules.python.…").
+var vendoredRulesPrefix = regexp.MustCompile(`^(?:\.?sentinel\.rules\.)+`)
 
 func (a *SemgrepAdapter) runCLI(ctx context.Context, binPath, repoPath string, cfg *config.Config) ([]orchestrator.Finding, error) {
 	// --disable-version-check stops Semgrep phoning home (and stalling when offline).
@@ -280,9 +301,11 @@ func (a *SemgrepAdapter) runCLI(ctx context.Context, binPath, repoPath string, c
 	}
 	args = append(args, "--config", ruleTarget)
 
-	// "--config auto" cannot be combined with --metrics=off (Semgrep exits 2), so add the
-	// registry's default pack explicitly, only when online and reachable.
-	if rs := cfg.Scanners.SAST.Ruleset; (rs == "" || rs == "auto") && !cfg.Offline {
+	// Registry rules are fetched live and are NOT version-addressable: the registry
+	// content changes without the Semgrep binary changing, so an implicit p/default
+	// makes two scans of the same commit disagree (R-3). Fetch it only when the user
+	// opts in with scanners.sast.use_registry.
+	if rs := cfg.Scanners.SAST.Ruleset; (rs == "" || rs == "auto") && !cfg.Offline && cfg.Scanners.SAST.UseRegistry {
 		if registryReachable() {
 			args = append(args, "--config", "p/default")
 		} else {
@@ -290,17 +313,27 @@ func (a *SemgrepAdapter) runCLI(ctx context.Context, binPath, repoPath string, c
 		}
 	}
 
-	if !cfg.Offline && len(cfg.Scanners.SAST.Packs) > 0 {
-		if registryReachable() {
-			for _, pack := range cfg.Scanners.SAST.Packs {
-				pack = strings.TrimSpace(pack)
-				if pack != "" {
-					args = append(args, "--config", pack)
-				}
-			}
-		} else {
-			fmt.Fprintln(os.Stderr, "semgrep: registry unreachable, skipping configured registry packs")
+	// Configured packs: a local file (for example a pack vendored by
+	// `sentinel rules sync`) is always usable, including offline. Only a bare
+	// registry pack name needs the network.
+	for _, pack := range cfg.Scanners.SAST.Packs {
+		pack = strings.TrimSpace(pack)
+		if pack == "" {
+			continue
 		}
+		if resolved, ok := resolveExtraRule(cfg.ConfigDir, repoPath, pack); ok {
+			args = append(args, "--config", resolved)
+			continue
+		}
+		if cfg.Offline {
+			fmt.Fprintf(os.Stderr, "semgrep: skipping registry pack %q in offline mode\n", pack)
+			continue
+		}
+		if !registryReachable() {
+			fmt.Fprintf(os.Stderr, "semgrep: registry unreachable, skipping registry pack %q\n", pack)
+			continue
+		}
+		args = append(args, "--config", pack)
 	}
 
 	for _, extraRule := range cfg.Scanners.SAST.ExtraRules {
@@ -427,7 +460,9 @@ func ParseOutput(data []byte, repoPath string, cfg *config.Config) ([]orchestrat
 			sev = orchestrator.SeverityLow
 		}
 
-		cweStr := "CWE-20"
+		// A rule with no CWE metadata has no CWE. Defaulting to CWE-20 (Improper Input
+		// Validation) invented a classification the rule never made (R-8).
+		cweStr := ""
 		if res.Extra.Metadata.CWE != nil {
 			cweStr = fmt.Sprintf("%v", res.Extra.Metadata.CWE)
 		}
@@ -446,6 +481,20 @@ func ParseOutput(data []byte, repoPath string, cfg *config.Config) ([]orchestrat
 			strings.Contains(checkLower, "hardcoded-token") ||
 			strings.Contains(checkLower, "hardcoded-key") {
 			category = orchestrator.CategorySecret
+		}
+		// Rules about infrastructure configuration belong to the IaC category no matter
+		// which engine matched them. Without this the same Dockerfile:1 defect was 'iac'
+		// when reported by Trivy and 'sast' when reported by Semgrep, so per-category
+		// counts depended on which engine finished first (R-1).
+		if category == orchestrator.CategorySAST &&
+			(strings.Contains(checkLower, "docker") ||
+				strings.Contains(checkLower, "terraform") ||
+				strings.Contains(checkLower, "k8s") ||
+				strings.Contains(checkLower, "kubernetes") ||
+				strings.Contains(checkLower, "github-action") ||
+				strings.Contains(checkLower, "gha-") ||
+				catLower == "infrastructure") {
+			category = orchestrator.CategoryIaC
 		}
 
 		snippet := strings.TrimSpace(res.Extra.Lines)
@@ -615,6 +664,124 @@ func (a *SemgrepAdapter) runNativeFallback(repoPath string, cfg *config.Config) 
 			Message:  "XML parser configured with external entity resolution allows XXE attacks",
 			Pattern:  regexp.MustCompile(`(?i)(?:XMLParser\s*\(.*resolve_entities\s*=\s*True|xml\.sax\.make_parser)`),
 			Exts:     []string{".py"},
+		},
+
+		// --- PHP ---
+		{
+			ID:       "sast-php-sql-injection-concat",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-89",
+			Message:  "Potential SQL Injection: PDO/mysqli query built by string concatenation",
+			Pattern:  regexp.MustCompile(`(?i)->(?:query|exec)\s*\(\s*["'][^"']*["']\s*\.`),
+			Exts:     []string{".php"},
+		},
+		{
+			ID:       "sast-php-command-injection",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-78",
+			Message:  "Potential Command Injection: shell execution with a variable argument",
+			Pattern:  regexp.MustCompile(`(?i)\b(?:shell_exec|system|exec|passthru|popen)\s*\(\s*\$`),
+			Exts:     []string{".php"},
+		},
+		{
+			ID:       "sast-php-unsafe-unserialize",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-502",
+			Message:  "Unsafe PHP object deserialization via unserialize()",
+			Pattern:  regexp.MustCompile(`(?i)\bunserialize\s*\(`),
+			Exts:     []string{".php"},
+		},
+		{
+			ID:       "sast-php-weak-crypto-md5",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-327",
+			Message:  "Use of broken hashing algorithm (md5/sha1) in PHP",
+			Pattern:  regexp.MustCompile(`(?i)\b(?:md5|sha1)\s*\(`),
+			Exts:     []string{".php"},
+		},
+		{
+			ID:       "sast-php-path-traversal",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-22",
+			Message:  "Potential Path Traversal: file function called with a variable path",
+			Pattern:  regexp.MustCompile(`(?i)\b(?:file_get_contents|fopen|readfile)\s*\(\s*\$`),
+			Exts:     []string{".php"},
+		},
+
+		// --- Ruby ---
+		{
+			ID:       "sast-ruby-sql-injection-concat",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-89",
+			Message:  "Potential SQL Injection: query built by string concatenation in Ruby",
+			Pattern:  regexp.MustCompile(`(?i)\.execute\s*\(\s*["'][^"']*["']\s*\+`),
+			Exts:     []string{".rb"},
+		},
+		{
+			ID:       "sast-ruby-command-injection",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-78",
+			Message:  "Potential Command Injection: shell command built by concatenation",
+			Pattern:  regexp.MustCompile(`(?i)\b(?:system|exec|spawn)\s*\(\s*["'][^"']*["']\s*\+`),
+			Exts:     []string{".rb"},
+		},
+		{
+			ID:       "sast-ruby-unsafe-marshal",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-502",
+			Message:  "Unsafe deserialization: Marshal.load constructs arbitrary Ruby objects",
+			Pattern:  regexp.MustCompile(`(?i)\bMarshal\.load\s*\(`),
+			Exts:     []string{".rb"},
+		},
+		{
+			ID:       "sast-ruby-weak-crypto-md5",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-327",
+			Message:  "Use of broken hashing algorithm (Digest::MD5) in Ruby",
+			Pattern:  regexp.MustCompile(`(?i)\bDigest::(?:MD5|SHA1)\b`),
+			Exts:     []string{".rb"},
+		},
+		{
+			ID:       "sast-ruby-yaml-load",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-502",
+			Message:  "Unsafe YAML load that can instantiate arbitrary objects",
+			Pattern:  regexp.MustCompile(`(?i)\bYAML\.load\s*\(\s*[^,\)]+\s*\)`),
+			Exts:     []string{".rb"},
+		},
+
+		// --- Java ---
+		{
+			ID:       "sast-java-sql-injection-concat",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-89",
+			Message:  "Potential SQL Injection: JDBC query built by string concatenation",
+			Pattern:  regexp.MustCompile(`(?i)\.execute(?:Query|Update)?\s*\(\s*"[^"]*"\s*\+`),
+			Exts:     []string{".java"},
+		},
+		{
+			ID:       "sast-java-command-injection",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-78",
+			Message:  "Potential Command Injection: Runtime.exec with a concatenated command",
+			Pattern:  regexp.MustCompile(`(?i)Runtime\.getRuntime\(\)\.exec\s*\(\s*"[^"]*"\s*\+`),
+			Exts:     []string{".java"},
+		},
+		{
+			ID:       "sast-java-unsafe-deserialization",
+			Severity: orchestrator.SeverityCritical,
+			CWE:      "CWE-502",
+			Message:  "Unsafe Java deserialization via ObjectInputStream.readObject()",
+			Pattern:  regexp.MustCompile(`(?i)\.readObject\s*\(\s*\)`),
+			Exts:     []string{".java"},
+		},
+		{
+			ID:       "sast-java-weak-crypto-md5",
+			Severity: orchestrator.SeverityHigh,
+			CWE:      "CWE-327",
+			Message:  "Use of broken hashing algorithm (MD5/SHA-1) in Java",
+			Pattern:  regexp.MustCompile(`(?i)MessageDigest\.getInstance\s*\(\s*["'](?:MD5|SHA-?1)["']`),
+			Exts:     []string{".java"},
 		},
 	}
 

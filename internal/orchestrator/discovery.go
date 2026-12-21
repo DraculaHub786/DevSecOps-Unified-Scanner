@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -184,6 +185,8 @@ func Discover(repoPath string) (*DiscoveryResult, error) {
 		return nil
 	})
 
+	// Every slice comes from a map, so sort before returning: the discovery block of a
+	// report must not change between two runs over the same tree (R-2).
 	for l := range langSet {
 		result.Languages = append(result.Languages, l)
 	}
@@ -199,6 +202,11 @@ func Discover(repoPath string) (*DiscoveryResult, error) {
 	for ep := range entryPointSet {
 		result.EntryPoints = append(result.EntryPoints, ep)
 	}
+	sort.Strings(result.Languages)
+	sort.Strings(result.Manifests)
+	sort.Strings(result.Lockfiles)
+	sort.Strings(result.IaCFiles)
+	sort.Strings(result.EntryPoints)
 	result.TotalFiles = totalFiles
 
 	return result, err

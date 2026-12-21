@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -200,6 +201,34 @@ func PrintDoctor(tools []ToolStatus) {
 		fmt.Println("   Run 'bash plugins/install.sh' (or 'plugins/install.ps1') to vendor pinned binaries.")
 	}
 	fmt.Println()
+}
+
+// UpdateTrivyDB runs the one explicit advisory-database refresh. Scans themselves pass
+// --skip-db-update so two runs of the same commit see the same advisories; refreshing
+// is a deliberate act performed here (2.3).
+func UpdateTrivyDB(w io.Writer) error {
+	path, err := adapters.FindToolBinary("trivy")
+	if err != nil || path == "" {
+		return fmt.Errorf("trivy not found: install it with plugins/install.ps1 (or install.sh) before refreshing the database")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	fmt.Fprintf(w, "Refreshing Trivy vulnerability database (%s)...\n", path)
+	res, err := adapters.RunTool(ctx, path, "image", "--download-db-only", "--quiet")
+	if err != nil {
+		return fmt.Errorf("trivy database download failed: %w", err)
+	}
+	if res.ExitCode != 0 {
+		msg := strings.TrimSpace(string(res.Stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(res.Stdout))
+		}
+		return fmt.Errorf("trivy exited %d while downloading the database: %s", res.ExitCode, msg)
+	}
+	fmt.Fprintln(w, "Trivy vulnerability database refreshed.")
+	return nil
 }
 
 // PrintPrivacy outputs all external network endpoints the tool can contact and why (Phase 7 / P-23).

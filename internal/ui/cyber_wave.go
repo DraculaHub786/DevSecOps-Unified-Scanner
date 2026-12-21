@@ -39,7 +39,7 @@ func RenderWaveform(step int, width int, entropy float64) []string {
 	// Secondary acoustic spectrum pulse wave
 	for i := 0; i < width; i++ {
 		angle := float64(i)*0.18 + float64(step)*0.25
-		val := math.Abs(math.Sin(angle)*math.Cos(angle*0.5))
+		val := math.Abs(math.Sin(angle) * math.Cos(angle*0.5))
 		idx := int(val * float64(len(waveBlocks)-1))
 		wave2.WriteRune(waveBlocks[idx])
 	}

@@ -359,9 +359,9 @@ func RunSimulationDemo(repoPath string) {
 	hud.Start(context.Background())
 
 	steps := []struct {
-		d     time.Duration
-		stage string
-		file  string
+		d          time.Duration
+		stage      string
+		file       string
 		c, h, m, l int
 	}{
 		{300 * time.Millisecond, "discovery", "Traversing AST dependency graph...", 0, 0, 0, 0},

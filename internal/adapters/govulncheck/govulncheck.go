@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,10 +68,17 @@ type ProgressMessage struct {
 }
 
 type OSVMessage struct {
-	ID      string   `json:"id"`
-	Aliases []string `json:"aliases"`
-	Summary string   `json:"summary"`
-	Details string   `json:"details"`
+	ID         string   `json:"id"`
+	Aliases    []string `json:"aliases"`
+	Summary    string   `json:"summary"`
+	Details    string   `json:"details"`
+	Severities []struct {
+		Type  string `json:"type"`
+		Score string `json:"score"`
+	} `json:"severity"`
+	DatabaseSpecific struct {
+		Severity string `json:"severity"`
+	} `json:"database_specific"`
 }
 
 type FindingMessage struct {
@@ -123,8 +131,16 @@ func ParseGovulncheckOutput(data []byte, repoPath string, cfg *config.Config) ([
 		}
 	}
 
+	// osvMap is a Go map: iterate sorted keys so the finding order is stable (R-2).
+	osvIDs := make([]string, 0, len(osvMap))
+	for id := range osvMap {
+		osvIDs = append(osvIDs, id)
+	}
+	sort.Strings(osvIDs)
+
 	var results []orchestrator.Finding
-	for osvID, osv := range osvMap {
+	for _, osvID := range osvIDs {
+		osv := osvMap[osvID]
 		findings := findingsByOSV[osvID]
 
 		// Determine reachability from call stack traces
@@ -189,6 +205,26 @@ func ParseGovulncheckOutput(data []byte, repoPath string, cfg *config.Config) ([
 			continue
 		}
 
+		// Severity and CVSS from the advisory record instead of a hardcoded high/7.5.
+		sev := orchestrator.SeverityHigh
+		cvss := 0.0
+		for _, s := range osv.Severities {
+			if strings.Contains(strings.ToUpper(s.Type), "CVSS_V3") {
+				if parsed := orchestrator.ParseCVSSv3Base(s.Score); parsed > 0 {
+					cvss = parsed
+					if mapped := orchestrator.SeverityFromCVSS(parsed); mapped != "" {
+						sev = mapped
+					}
+					break
+				}
+			}
+		}
+		if cvss == 0 {
+			if mapped := orchestrator.NormalizeAdvisorySeverity(osv.DatabaseSpecific.Severity); mapped != "" {
+				sev = mapped
+			}
+		}
+
 		finding := orchestrator.Finding{
 			ID:                findingID,
 			Source:            "govulncheck",
@@ -196,8 +232,8 @@ func ParseGovulncheckOutput(data []byte, repoPath string, cfg *config.Config) ([
 			Category:          orchestrator.CategorySCA,
 			Rule:              cve,
 			CVE:               cve,
-			Severity:          orchestrator.SeverityHigh,
-			CVSS:              7.5,
+			Severity:          sev,
+			CVSS:              cvss,
 			File:              "go.mod",
 			LineStart:         1,
 			LineEnd:           1,

@@ -3,10 +3,15 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/DraculaHub786/DevSecOps-Unified-Scanner/internal/orchestrator"
 )
+
+// ToolVersion is stamped into SARIF tool.driver.version. main sets it from the shared
+// build version so the report cannot drift from the binary.
+var ToolVersion = "1.0.2"
 
 // SARIF 2.1.0 JSON structures compatible with GitHub / GitLab Code Scanning.
 
@@ -102,6 +107,9 @@ func GenerateSARIFWithCoverage(findings []orchestrator.Finding, coverage []orche
 				"category": f.Category,
 				"cwe":      f.CWE,
 				"cve":      f.CVE,
+				// GitHub Code Scanning reads "security-severity" (a CVSS-style number) to
+				// colour a rule; without it every Sentinel result shows as "unknown".
+				"security-severity": securitySeverity(f),
 			}
 			if f.OWASP != "" {
 				ruleProps["owasp"] = f.OWASP
@@ -139,8 +147,13 @@ func GenerateSARIFWithCoverage(findings []orchestrator.Finding, coverage []orche
 			Message: SARIFMessage{
 				Text: f.Message,
 			},
+			// primaryLocationLineHash stays for GitHub's own dedupe; the explicit
+			// sentinelFinding key carries the finding's stable identity so a finding that
+			// shifts a few lines is still recognised as the same issue (5.4).
 			PartialFingerprints: map[string]string{
 				"primaryLocationLineHash": fp,
+				"sentinelFinding/v1":      fp,
+				"sentinelFindingId/v1":    f.ID,
 			},
 
 			Properties: map[string]string{
@@ -167,10 +180,25 @@ func GenerateSARIFWithCoverage(findings []orchestrator.Finding, coverage []orche
 		results = append(results, res)
 	}
 
-	var rules []SARIFRule
+	// ruleMap is a Go map: sort by ID so two runs emit byte-identical SARIF (R-2).
+	rules := make([]SARIFRule, 0, len(ruleMap))
 	for _, r := range ruleMap {
 		rules = append(rules, r)
 	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+
+	// Sort results too: a consumer that diffs two runs needs a stable order even when
+	// the caller passed findings in a different slice order.
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].RuleID != results[j].RuleID {
+			return results[i].RuleID < results[j].RuleID
+		}
+		li, lj := sarifStartLine(results[i]), sarifStartLine(results[j])
+		if li != lj {
+			return li < lj
+		}
+		return sarifURI(results[i]) < sarifURI(results[j])
+	})
 
 	runProps := make(map[string]interface{})
 	if len(coverage) > 0 {
@@ -185,7 +213,7 @@ func GenerateSARIFWithCoverage(findings []orchestrator.Finding, coverage []orche
 				Tool: SARIFTool{
 					Driver: SARIFDriver{
 						Name:           "Sentinel",
-						Version:        "0.1.1",
+						Version:        ToolVersion,
 						InformationURI: "https://github.com/DraculaHub786/DevSecOps-Unified-Scanner",
 						Rules:          rules,
 					},
@@ -197,6 +225,41 @@ func GenerateSARIFWithCoverage(findings []orchestrator.Finding, coverage []orche
 	}
 
 	return json.MarshalIndent(report, "", "  ")
+}
+
+func sarifStartLine(r SARIFResult) int {
+	if len(r.Locations) == 0 {
+		return 0
+	}
+	return r.Locations[0].PhysicalLocation.Region.StartLine
+}
+
+func sarifURI(r SARIFResult) string {
+	if len(r.Locations) == 0 {
+		return ""
+	}
+	return r.Locations[0].PhysicalLocation.ArtifactLocation.URI
+}
+
+// securitySeverity maps a finding to the CVSS-style number GitHub Code Scanning expects
+// in the rule property "security-severity". A real CVSS score wins; otherwise the
+// severity bracket maps to the conventional GitHub buckets.
+func securitySeverity(f orchestrator.Finding) string {
+	if f.CVSS > 0 {
+		return fmt.Sprintf("%.1f", f.CVSS)
+	}
+	switch strings.ToLower(f.Severity) {
+	case orchestrator.SeverityCritical:
+		return "9.0"
+	case orchestrator.SeverityHigh:
+		return "8.0"
+	case orchestrator.SeverityMedium:
+		return "5.5"
+	case orchestrator.SeverityLow:
+		return "3.0"
+	default:
+		return "0.0"
+	}
 }
 
 func sarifLevel(sev string) string {

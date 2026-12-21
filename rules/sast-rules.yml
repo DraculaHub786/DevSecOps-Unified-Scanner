@@ -170,9 +170,9 @@ rules:
               - pattern: $REQ.params.$PROP
               - pattern: $REQ.body.$PROP
               - pattern: $REQ.headers.$PROP
-              - pattern: $REQ.query
-              - pattern: $REQ.params
-              - pattern: $REQ.body
+              # NOTE: no bare "$REQ.query" source. It matches the method reference in
+              # `db.query(...)` itself and reported every parameterised JS query as
+              # tainted (the single FP in bench-detect).
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -516,6 +516,12 @@ rules:
           - pattern: os.Open(filepath.Join(..., $INPUT))
           - pattern: os.ReadFile(filepath.Join(..., $INPUT))
           - pattern: ioutil.ReadFile(filepath.Join(..., $INPUT))
+          - pattern: os.ReadFile($INPUT)
+          - pattern: ioutil.ReadFile($INPUT)
+          - pattern: os.Open($INPUT)
+      - pattern-not: os.ReadFile("...")
+      - pattern-not: ioutil.ReadFile("...")
+      - pattern-not: os.Open("...")
     message: Joining user-controlled path parameters with filepath.Join without filepath.Clean and prefix checks allows directory traversal (dot-dot-slash / ../).
     severity: ERROR
     languages: [go]
@@ -586,7 +592,9 @@ rules:
 
   - id: org-java-unsafe-object-input-stream
     patterns:
-      - pattern: new ObjectInputStream($STREAM).readObject()
+      - pattern-either:
+          - pattern: new ObjectInputStream($STREAM).readObject()
+          - pattern: $STREAM.readObject()
     message: Deserializing untrusted byte streams using ObjectInputStream allows remote code execution gadget chains.
     severity: ERROR
     languages: [java]
@@ -1112,6 +1120,7 @@ rules:
       - pattern-either:
           - pattern: ActiveRecord::Base.connection.execute("..." + $INPUT)
           - pattern: $CONN.execute("..." + $INPUT)
+          - pattern: $CONN.execute("..." + $INPUT + "...")
     message: Dynamic SQL execution via string concatenation in Ruby. Use parameterized query placeholders to prevent SQL injection.
     severity: ERROR
     languages: [ruby]

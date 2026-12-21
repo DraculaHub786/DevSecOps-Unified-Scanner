@@ -295,21 +295,7 @@ func runScanInternal(
 
 		// Re-correlate and recalculate summary counts
 		result.Findings = orchestrator.CorrelateAndDeduplicate(result.Findings)
-		result.Summary = orchestrator.SeveritySummary{Total: len(result.Findings)}
-		for _, f := range result.Findings {
-			switch strings.ToLower(f.Severity) {
-			case "critical":
-				result.Summary.Critical++
-			case "high":
-				result.Summary.High++
-			case "medium":
-				result.Summary.Medium++
-			case "low":
-				result.Summary.Low++
-			case "info":
-				result.Summary.Info++
-			}
-		}
+		result.Summary = orchestrator.Summarize(result.Findings)
 	}
 
 	// Filter baseline if requested
@@ -317,6 +303,8 @@ func runScanInternal(
 		if baselineSet, err := baseline.Load(absRepo); err == nil {
 			origCount := len(result.Findings)
 			result.Findings = baseline.FilterNewFindings(result.Findings, baselineSet)
+			// Recount after filtering: the header total must match the list below it.
+			result.Summary = orchestrator.Summarize(result.Findings)
 			fmt.Printf("🛡️ Baseline filter applied: %d accepted findings ignored (%d new findings remain)\n",
 				origCount-len(result.Findings), len(result.Findings))
 		} else {
@@ -332,6 +320,14 @@ func runScanInternal(
 	// Save to .sentinel/last-scan.json cache for instant explain / fix commands (P-11)
 	lastScanFile := filepath.Join(absRepo, ".sentinel", "last-scan.json")
 	_ = os.MkdirAll(filepath.Dir(lastScanFile), 0755)
+	// Carry first_seen forward from the previous scan so unchanged findings keep their
+	// original detection time instead of reporting as brand new on every run (R-7).
+	if prevData, err := os.ReadFile(lastScanFile); err == nil {
+		var prev orchestrator.ScanResult
+		if json.Unmarshal(prevData, &prev) == nil {
+			orchestrator.CarryForwardFirstSeen(result.Findings, prev.Findings)
+		}
+	}
 	if data, err := json.MarshalIndent(result, "", "  "); err == nil {
 		_ = os.WriteFile(lastScanFile, data, 0644)
 	}

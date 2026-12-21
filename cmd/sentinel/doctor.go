@@ -14,6 +14,7 @@ import (
 func newDoctorCmd() *cobra.Command {
 	var jsonOutput bool
 	var privacyOutput bool
+	var updateDB bool
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
@@ -21,6 +22,16 @@ func newDoctorCmd() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			if privacyOutput {
 				doctor.PrintPrivacy()
+				return
+			}
+
+			if updateDB {
+				// Refreshing the Trivy advisory DB is an explicit act: scans pass
+				// --skip-db-update so two runs of the same commit see the same advisories.
+				if err := doctor.UpdateTrivyDB(os.Stdout); err != nil {
+					fmt.Fprintf(os.Stderr, "database refresh failed: %v\n", err)
+					os.Exit(2)
+				}
 				return
 			}
 
@@ -45,6 +56,7 @@ func newDoctorCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output diagnostics in JSON format")
 	cmd.Flags().BoolVar(&privacyOutput, "privacy", false, "Audit and print all external network endpoints contacted and why")
+	cmd.Flags().BoolVar(&updateDB, "update-db", false, "Download a fresh Trivy vulnerability database (scans do not update it implicitly)")
 	return cmd
 }
 

@@ -63,6 +63,9 @@ type osvScanOutput struct {
 					Type  string `json:"type"`
 					Score string `json:"score"`
 				} `json:"severity"`
+				DatabaseSpecific struct {
+					Severity string `json:"severity"`
+				} `json:"database_specific"`
 			} `json:"vulnerabilities"`
 		} `json:"packages"`
 	} `json:"results"`
@@ -202,6 +205,9 @@ func (a *OSVAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Confi
 		return nil, fmt.Errorf("failed to parse osv-scanner JSON output: %w", err)
 	}
 
+	// One walk of the repository, reused for every advisory (was: a full walk per vuln).
+	reach := buildReachabilityIndex(repoPath)
+
 	var findings []orchestrator.Finding
 	for _, res := range report.Results {
 		srcPath := res.Source.Path
@@ -260,11 +266,30 @@ func (a *OSVAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Confi
 					}
 				}
 
+				// Severity and CVSS come from the advisory itself. The previous code
+				// hardcoded high/7.5 for every finding, so a Low advisory scored the
+				// same as a Critical one (R-8).
 				sev := orchestrator.SeverityHigh
-				cvss := 7.5
+				cvss := 0.0
+				for _, s := range vuln.Severities {
+					if strings.Contains(strings.ToUpper(s.Type), "CVSS_V3") {
+						if parsed := orchestrator.ParseCVSSv3Base(s.Score); parsed > 0 {
+							cvss = parsed
+							if mapped := orchestrator.SeverityFromCVSS(parsed); mapped != "" {
+								sev = mapped
+							}
+							break
+						}
+					}
+				}
+				if cvss == 0 {
+					if mapped := orchestrator.NormalizeAdvisorySeverity(vuln.DatabaseSpecific.Severity); mapped != "" {
+						sev = mapped
+					}
+				}
 
 				// Check reachability with honest label (P-13)
-				reachable := a.checkReachability(pkg.Package.Name, repoPath)
+				reachable := reach.IsImported(pkg.Package.Name)
 				reachLevel := "unimported"
 				reachLabel := "[Reachability: unimported]"
 				if reachable {
@@ -346,6 +371,8 @@ func (a *OSVAdapter) runNativeFallback(repoPath string, cfg *config.Config, disc
 	if discovery == nil || len(discovery.Manifests) == 0 {
 		return nil, fmt.Errorf("%w: no lockfile found; dependency scanning did not run", orchestrator.ErrSkipped)
 	}
+
+	reach := buildReachabilityIndex(repoPath)
 
 	vulnDB := []knownVuln{
 		{
@@ -606,7 +633,7 @@ func (a *OSVAdapter) runNativeFallback(repoPath string, cfg *config.Config, disc
 
 						checkRe := regexp.MustCompile(dbEntry.Vulnerable)
 						if checkRe.MatchString(ver) {
-							reachable := a.checkReachability(dbEntry.Package, repoPath)
+							reachable := reach.IsImported(dbEntry.Package)
 							reachLevel := "unimported"
 							reachLabel := "[Reachability: unimported]"
 							if reachable {
@@ -684,7 +711,7 @@ func (a *OSVAdapter) runNativeFallback(repoPath string, cfg *config.Config, disc
 
 						checkRe := regexp.MustCompile(dbEntry.Vulnerable)
 						if checkRe.MatchString(ver) {
-							reachable := a.checkReachability(dbEntry.Package, repoPath)
+							reachable := reach.IsImported(dbEntry.Package)
 							reachLevel := "unimported"
 							reachLabel := "[Reachability: unimported]"
 							if reachable {
@@ -730,67 +757,5 @@ func (a *OSVAdapter) runNativeFallback(repoPath string, cfg *config.Config, disc
 	return findings, nil
 }
 
-func (a *OSVAdapter) checkReachability(pkgName, repoPath string) bool {
-	if pkgName == "" {
-		return false
-	}
-	found := false
-	_ = filepath.Walk(repoPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil || found {
-			return nil
-		}
-		if info.IsDir() {
-			base := info.Name()
-			if base == "node_modules" || base == ".git" || base == "vendor" || base == "dist" || base == "build" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		// P-13: Skip test files so reachability only reflects non-test application code
-		slashPath := filepath.ToSlash(strings.ToLower(path))
-		if strings.Contains(slashPath, "/test/") || strings.Contains(slashPath, "/tests/") ||
-			strings.Contains(slashPath, "/testdata/") ||
-			strings.HasSuffix(slashPath, "_test.go") ||
-			strings.HasSuffix(slashPath, ".test.js") || strings.HasSuffix(slashPath, ".spec.js") ||
-			strings.HasSuffix(slashPath, ".test.ts") || strings.HasSuffix(slashPath, ".spec.ts") ||
-			strings.HasPrefix(filepath.Base(slashPath), "test_") ||
-			strings.HasSuffix(slashPath, "_test.py") || strings.HasSuffix(slashPath, "test.py") {
-			return nil
-		}
-
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext == ".js" || ext == ".ts" || ext == ".py" || ext == ".go" || ext == ".java" {
-			data, err := os.ReadFile(path)
-			if err == nil && isPackageImported(pkgName, string(data), ext) {
-				found = true
-			}
-		}
-		return nil
-	})
-	return found
-}
-
-func isPackageImported(pkgName, content, ext string) bool {
-	escaped := regexp.QuoteMeta(pkgName)
-	switch ext {
-	case ".js", ".ts":
-		// require('pkg'), require("pkg"), import ... from 'pkg', import('pkg')
-		re := regexp.MustCompile(`(?m)(?:require\s*\(\s*['"]|import\s+.*?from\s+['"]|import\s*\(\s*['"])(?:@[^'"\/]+\/)?` + escaped + `(?:['"\/])`)
-		return re.MatchString(content)
-	case ".py":
-		// import pkg, from pkg import ...
-		re := regexp.MustCompile(`(?m)(?:^\s*import\s+` + escaped + `\b|^\s*from\s+` + escaped + `\b)`)
-		return re.MatchString(content)
-	case ".go":
-		// import "pkg" or "github.com/.../pkg"
-		re := regexp.MustCompile(`(?m)["'](?:[a-zA-Z0-9_\-\.\/]+\/)?` + escaped + `["']`)
-		return re.MatchString(content)
-	case ".java":
-		// import pkg.*; import com.example.pkg; import static ...
-		re := regexp.MustCompile(`(?m)^\s*import\s+(?:static\s+)?[a-zA-Z0-9_\.]*\b` + escaped + `\b`)
-		return re.MatchString(content)
-	default:
-		return strings.Contains(content, pkgName)
-	}
-}
+// Reachability now lives in reachindex.go: one repository walk per scan instead of
+// one walk per vulnerability, and exact import matching instead of a substring search.

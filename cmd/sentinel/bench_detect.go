@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -192,7 +193,14 @@ func newBenchDetectCmd() *cobra.Command {
 				"CATEGORY", "TP", "FP", "FN", "PRECISION", "RECALL", "F1-SCORE")
 			fmt.Fprintf(out, "%s\n", strings.Repeat("-", 75))
 
-			for cat, m := range catMetrics {
+			// catMetrics is a map: sort so the table is byte-identical between runs.
+			cats := make([]string, 0, len(catMetrics))
+			for cat := range catMetrics {
+				cats = append(cats, cat)
+			}
+			sort.Strings(cats)
+			for _, cat := range cats {
+				m := catMetrics[cat]
 				fmt.Fprintf(out, "%-15s | %4d | %4d | %4d | %9.1f%% | %9.1f%% | %10.3f\n",
 					strings.ToUpper(cat), m.TP, m.FP, m.FN, m.Precision()*100, m.Recall()*100, m.F1())
 			}

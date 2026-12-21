@@ -60,15 +60,16 @@ type trivyOutput struct {
 			} `json:"CauseMetadata"`
 		} `json:"Misconfigurations"`
 		Vulnerabilities []struct {
-			VulnerabilityID  string   `json:"VulnerabilityID"`
-			PkgName          string   `json:"PkgName"`
-			InstalledVersion string   `json:"InstalledVersion"`
-			FixedVersion     string   `json:"FixedVersion"`
-			Title            string   `json:"Title"`
-			Description      string   `json:"Description"`
-			Severity         string   `json:"Severity"`
-			PrimaryURL       string   `json:"PrimaryURL"`
-			CweIDs           []string `json:"CweIDs"`
+			VulnerabilityID  string              `json:"VulnerabilityID"`
+			PkgName          string              `json:"PkgName"`
+			InstalledVersion string              `json:"InstalledVersion"`
+			FixedVersion     string              `json:"FixedVersion"`
+			Title            string              `json:"Title"`
+			Description      string              `json:"Description"`
+			Severity         string              `json:"Severity"`
+			PrimaryURL       string              `json:"PrimaryURL"`
+			CweIDs           []string            `json:"CweIDs"`
+			CVSS             map[string]trivyCVS `json:"CVSS"`
 		} `json:"Vulnerabilities"`
 		Licenses []struct {
 			Severity string `json:"Severity"`
@@ -194,8 +195,14 @@ func (a *TrivyAdapter) runCLI(ctx context.Context, binPath, repoPath string, cfg
 				allFindings = append(allFindings, scaFindings...)
 			}
 		} else {
-			// Online mode: run SCA scan
-			scaArgs := []string{"fs", "--format", "json", "--scanners", "vuln,license", "--skip-check-update", repoPath}
+			// Online mode: run SCA scan. The advisory DB is reused unless the caller
+			// explicitly asked to refresh it: with an auto-updating DB two scans of
+			// the same commit can see different advisories (R-4).
+			scaArgs := []string{"fs", "--format", "json", "--scanners", "vuln,license", "--skip-check-update"}
+			if !cfg.Scanners.SCA.RefreshDB {
+				scaArgs = append(scaArgs, "--skip-db-update")
+			}
+			scaArgs = append(scaArgs, repoPath)
 			scaRes, err := adapters.RunTool(ctx, binPath, scaArgs...)
 			if err != nil {
 				if isVulnDBUnavailable(err.Error(), "") {
@@ -310,15 +317,24 @@ func (a *TrivyAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Con
 			if msg == "" {
 				msg = fmt.Sprintf("Vulnerability %s in dependency %s (fixed in: %s)", vuln.VulnerabilityID, snippet, vuln.FixedVersion)
 			}
+			cvss := maxTrivyCVSS(vuln.CVSS)
+			sev := mapTrivySeverity(vuln.Severity)
+			if cvss > 0 {
+				if mapped := orchestrator.SeverityFromCVSS(cvss); mapped != "" &&
+					orchestrator.SeverityRank(mapped) > orchestrator.SeverityRank(sev) {
+					sev = mapped
+				}
+			}
 			f := orchestrator.Finding{
 				ID:          findingID,
 				Source:      "trivy",
 				Engine:      orchestrator.EngineExternal,
 				Category:    orchestrator.CategorySCA,
 				Rule:        vuln.VulnerabilityID,
-				Severity:    mapTrivySeverity(vuln.Severity),
+				Severity:    sev,
 				CVE:         vuln.VulnerabilityID,
 				CWE:         cwe,
+				CVSS:        cvss,
 				File:        relFile,
 				LineStart:   1,
 				LineEnd:     1,
@@ -405,6 +421,28 @@ func (a *TrivyAdapter) ParseOutput(data []byte, repoPath string, cfg *config.Con
 	}
 
 	return findings, nil
+}
+
+// trivyCVS mirrors one entry of Trivy's "CVSS" map (keyed by source: nvd, redhat, ...).
+type trivyCVS struct {
+	V3Score  float64 `json:"V3Score"`
+	V3Vector string  `json:"V3Vector"`
+}
+
+// maxTrivyCVSS picks the highest V3 score across all CVSS sources. Trivy previously
+// left CVSS at 0 for every SCA finding because the field was never parsed (R-8).
+func maxTrivyCVSS(scores map[string]trivyCVS) float64 {
+	best := 0.0
+	for _, s := range scores {
+		score := s.V3Score
+		if score <= 0 && s.V3Vector != "" {
+			score = orchestrator.ParseCVSSv3Base(s.V3Vector)
+		}
+		if score > best {
+			best = score
+		}
+	}
+	return best
 }
 
 func mapTrivySeverity(sev string) string {
