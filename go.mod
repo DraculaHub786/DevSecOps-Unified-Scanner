@@ -2,10 +2,9 @@ module github.com/DraculaHub786/DevSecOps-Unified-Scanner
 
 go 1.27.3
 
-
 require (
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/sys v0.48.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.60.1
 )
