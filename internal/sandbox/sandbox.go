@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var controlFiles = map[string]bool{
@@ -55,10 +56,17 @@ func Prepare(repo string) (root string, hidden []string, cleanup func(), err err
 		return repo, hidden, cleanup, err
 	}
 
-	tmp, err := os.MkdirTemp("", "sentinel-sandbox-*")
+	// Next to the repo first, so hard links work (same filesystem). Fall back to the
+	// system temp folder, where files are copied.
+	sweepStale(filepath.Dir(abs))
+	tmp, err := os.MkdirTemp(filepath.Dir(abs), mirrorPrefix+"*")
+	if err != nil {
+		tmp, err = os.MkdirTemp("", mirrorPrefix+"*")
+	}
 	if err != nil {
 		return "", nil, cleanup, err
 	}
+	_ = os.WriteFile(filepath.Join(tmp, mirrorMarker), nil, 0o600)
 	cleanup = func() { _ = os.RemoveAll(tmp) }
 	err = walk(func(path, rel string, d fs.DirEntry) error {
 		dst := filepath.Join(tmp, rel)
@@ -74,21 +82,61 @@ func Prepare(repo string) (root string, hidden []string, cleanup func(), err err
 		return copyFile(path, dst)
 	})
 	if err == nil {
-		// A gitdir pointer keeps history scanning working, including on Windows.
-		gitDir := filepath.Join(abs, ".git")
-		if fi, e := os.Stat(gitDir); e == nil {
-			if fi.IsDir() {
-				err = os.WriteFile(filepath.Join(tmp, ".git"), []byte("gitdir: "+filepath.ToSlash(gitDir)+"\n"), 0o600)
-			} else {
-				err = fmt.Errorf("cannot sandbox a linked git worktree; scan the main checkout")
-			}
-		}
+		err = linkGit(abs, tmp)
 	}
 	if err != nil {
 		cleanup()
 		return "", nil, func() {}, err
 	}
 	return tmp, hidden, cleanup, nil
+}
+
+const (
+	mirrorPrefix = ".sentinel-sandbox-"
+	mirrorMarker = ".sentinel-sandbox-marker"
+)
+
+// linkGit points the mirror at the real git data so history scans still work.
+// It handles normal repos, linked worktrees and submodules.
+func linkGit(repo, mirror string) error {
+	dotGit := filepath.Join(repo, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return nil // not a git repo
+	}
+	target := dotGit
+	if !fi.IsDir() {
+		data, err := os.ReadFile(dotGit)
+		if err != nil {
+			return err
+		}
+		rest, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+		if !ok {
+			return fmt.Errorf("unrecognised .git file")
+		}
+		target = strings.TrimSpace(rest)
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repo, target)
+		}
+	}
+	return os.WriteFile(filepath.Join(mirror, ".git"), []byte("gitdir: "+filepath.ToSlash(filepath.Clean(target))+"\n"), 0o600)
+}
+
+// sweepStale removes mirrors that a killed scan left behind.
+func sweepStale(parent string) {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), mirrorPrefix) {
+			continue
+		}
+		p := filepath.Join(parent, e.Name())
+		if fi, err := os.Stat(filepath.Join(p, mirrorMarker)); err == nil && time.Since(fi.ModTime()) > 6*time.Hour {
+			_ = os.RemoveAll(p)
+		}
+	}
 }
 
 func copyFile(src, dst string) error {

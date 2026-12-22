@@ -102,6 +102,11 @@ func runGuardWithPolicy(absRepo, stage, failOn string, scanAll bool, configPath 
 		}
 	}
 	cfg.TrustRepo = trustRepoPolicy
+	if strings.EqualFold(stage, "pre-push") {
+		// A secret added and then deleted before the push is still pushed.
+		cfg.Scanners.Secrets.ScanHistory = true
+		cfg.HistoryRange = pushRange(absRepo)
+	}
 
 	if failOn != "" {
 		cfg.Thresholds.FailOn = failOn

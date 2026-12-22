@@ -22,7 +22,7 @@ func TestShannonEntropyAndPlaceholders(t *testing.T) {
 	if !isLikelyPlaceholder("changeme1234", `api_key = "changeme1234"`) {
 		t.Error("expected changeme1234 to be filtered as placeholder")
 	}
-	if !isLikelyPlaceholder("realLookingToken98765", `api_key = "realLookingToken98765" // sentinel:ignore`) {
+	if !hasInlineAllow(`api_key = "realLookingToken98765" // sentinel:ignore`) {
 		t.Error("expected inline sentinel:ignore comment to suppress finding")
 	}
 	if isLikelyPlaceholder("Sup3rS3cretValue99", `DB_PASSWORD=Sup3rS3cretValue99`) {

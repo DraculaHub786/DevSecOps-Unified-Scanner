@@ -303,7 +303,7 @@ func (a *GitleaksAdapter) runNativeFallbackWithFiles(ctx context.Context, repoPa
 				allSubs := r.Pattern.FindAllStringSubmatch(line, -1)
 				for _, sub := range allSubs {
 					secretVal := extractSecret(sub)
-					if secretVal == "" || isLikelyPlaceholder(secretVal, line) {
+					if secretVal == "" || skipSecret(cfg, secretVal, line) {
 						continue
 					}
 					if r.MinEntropy > 0 && shannonEntropy(secretVal) < r.MinEntropy {
@@ -336,7 +336,7 @@ func (a *GitleaksAdapter) runNativeFallbackWithFiles(ctx context.Context, repoPa
 			// Generated rules add coverage where the hand-written ones found nothing.
 			if len(fileFindings) == 0 || fileFindings[len(fileFindings)-1].LineStart != lineNum {
 				for _, h := range matchGenerated(rel, line) {
-					if isLikelyPlaceholder(h.secret, line) {
+					if skipSecret(cfg, h.secret, line) {
 						continue
 					}
 					redacted := redactSecret(h.secret)

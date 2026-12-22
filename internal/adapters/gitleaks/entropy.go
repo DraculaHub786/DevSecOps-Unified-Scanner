@@ -38,11 +38,19 @@ func shannonEntropy(s string) float64 {
 
 // isLikelyPlaceholder suppresses obvious documentation/test placeholders and
 // explicit inline allowlist comments (gitleaks:allow, sentinel:ignore).
+// hasInlineAllow reports an inline suppression comment. The repository controls
+// these comments, so they only count when the repo policy is trusted.
+func hasInlineAllow(line string) bool {
+	low := strings.ToLower(line)
+	return strings.Contains(low, "gitleaks:allow") || strings.Contains(low, "sentinel:ignore")
+}
+
+// skipSecret decides whether a match is a placeholder or an allowed line.
+func skipSecret(cfg *config.Config, secret, line string) bool {
+	return (cfg.TrustRepo && hasInlineAllow(line)) || isLikelyPlaceholder(secret, line)
+}
+
 func isLikelyPlaceholder(secret, line string) bool {
-	lowLine := strings.ToLower(line)
-	if strings.Contains(lowLine, "gitleaks:allow") || strings.Contains(lowLine, "sentinel:ignore") {
-		return true
-	}
 	low := strings.ToLower(strings.TrimSpace(secret))
 	if low == "" {
 		return true
@@ -62,7 +70,7 @@ func isLikelyPlaceholder(secret, line string) bool {
 		"changeme", "change_me", "your_api_key", "your-api-key", "your_token",
 		"your-token", "your_secret", "your-secret", "your_password", "your-password",
 		"replace_me", "replace-me", "placeholder", "<secret>", "<token>", "<password>",
-		"example_key", "example_token", "dummy_secret", "test_password", "not_a_secret",
+		"example_key", "example_token", "akiaiosfodnn7example", "dummy_secret", "test_password", "not_a_secret",
 	}
 	for _, p := range placeholders {
 		if strings.Contains(low, p) {
@@ -75,7 +83,13 @@ func isLikelyPlaceholder(secret, line string) bool {
 // scanGitHistoryNative scans the last 200 commits' added lines in git history for
 // hardcoded secrets using the embedded rule set when the external gitleaks binary is absent.
 func scanGitHistoryNative(repoPath string, cfg *config.Config, rules []secretRule) ([]orchestrator.Finding, error) {
-	cmd := exec.Command("git", "log", "-p", "-n", "200", "--no-color", "-U0", "--diff-filter=AM")
+	args := []string{"log", "-p", "--no-color", "-U0", "--diff-filter=AM"}
+	if cfg.HistoryRange != "" {
+		args = append(args, cfg.HistoryRange, "--") // "--" so a range is never read as a path
+	} else {
+		args = append(args, "-n", "200")
+	}
+	cmd := exec.Command("git", args...)
 	cmd.Dir = repoPath
 	out, err := cmd.Output()
 	if err != nil {
@@ -130,7 +144,7 @@ func scanGitHistoryNative(repoPath string, cfg *config.Config, rules []secretRul
 				matches := r.Pattern.FindAllStringSubmatch(added, -1)
 				for _, sub := range matches {
 					secretVal := extractSecret(sub)
-					if secretVal == "" || isLikelyPlaceholder(secretVal, added) {
+					if secretVal == "" || skipSecret(cfg, secretVal, added) {
 						continue
 					}
 					if r.MinEntropy > 0 && shannonEntropy(secretVal) < r.MinEntropy {

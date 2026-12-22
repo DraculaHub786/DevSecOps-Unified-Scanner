@@ -50,3 +50,47 @@ rules:
           @$LIMITER.limit(...)
           def $F(...):
             ...
+  - id: org-go-route-missing-rate-limit
+    languages: [go]
+    severity: WARNING
+    message: "State-changing route has no rate limiter. Add one with $R.Use(...) before registering it, or pass it to this route."
+    metadata:
+      cwe: "CWE-770"
+      owasp: "A04:2021-Insecure Design"
+      category: resilience
+      confidence: LOW
+    patterns:
+      - pattern-either:
+          - pattern: $R.POST($PATH, $...ARGS)
+          - pattern: $R.PUT($PATH, $...ARGS)
+          - pattern: $R.PATCH($PATH, $...ARGS)
+          - pattern: $R.DELETE($PATH, $...ARGS)
+      - metavariable-regex:
+          metavariable: $R
+          regex: ^(r|e|g|router|engine|api|v1|group)$
+      - pattern-not-regex: (?i)limit|throttle
+      - pattern-not-inside:
+          patterns:
+            - pattern: |
+                $R.Use($L)
+                ...
+            - metavariable-regex:
+                metavariable: $L
+                regex: (?i).*(limit|throttle).*
+  - id: org-go-http-handler-missing-rate-limit
+    languages: [go]
+    severity: WARNING
+    message: "Handler registered without a rate limiter. Wrap it, for example mux.Handle(path, limiter(handler))."
+    metadata:
+      cwe: "CWE-770"
+      owasp: "A04:2021-Insecure Design"
+      category: resilience
+      confidence: LOW
+    patterns:
+      - pattern-either:
+          - pattern: $MUX.HandleFunc($S, $H)
+          - pattern: $MUX.Handle($S, $H)
+      - metavariable-regex:
+          metavariable: $S
+          regex: ^"(POST|PUT|PATCH|DELETE) 
+      - pattern-not-regex: (?i)limit|throttle

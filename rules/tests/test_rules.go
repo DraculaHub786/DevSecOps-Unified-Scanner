@@ -79,3 +79,21 @@ func ok(db *sql.DB, input string) {
 	// ok: org-go-command-injection-sh
 	exec.Command("ls", "-la")
 }
+
+// Per-route rate limiting
+func routeLimitSetup(r *Engine, mux *http.ServeMux, h http.HandlerFunc, limiter func(http.Handler) http.Handler) {
+	// ruleid: org-go-route-missing-rate-limit
+	r.POST("/login", h)
+	// ok: org-go-route-missing-rate-limit
+	r.POST("/login2", rateLimit(), h)
+	// ruleid: org-go-http-handler-missing-rate-limit
+	mux.HandleFunc("POST /pay", h)
+	// ok: org-go-http-handler-missing-rate-limit
+	mux.Handle("POST /pay2", limiter(h))
+}
+
+func routeLimitGrouped(g *Engine, h http.HandlerFunc) {
+	g.Use(rateLimit())
+	// ok: org-go-route-missing-rate-limit
+	g.DELETE("/x", h)
+}

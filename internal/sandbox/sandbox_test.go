@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +37,47 @@ func TestPrepare(t *testing.T) {
 		t.Error("a clean repo must not be copied")
 	} else {
 		c()
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	c := exec.Command("git", append([]string{"-c", "user.email=a@b", "-c", "user.name=a"}, args...)...)
+	c.Dir = dir
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s", args, out)
+	}
+	return string(out)
+}
+
+func TestMirrorIsBesideRepoAndKeepsGit(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	os.MkdirAll(repo, 0o755)
+	git(t, repo, "init", "-q")
+	os.WriteFile(filepath.Join(repo, "a.txt"), []byte("1"), 0o644)
+	os.WriteFile(filepath.Join(repo, ".gitleaksignore"), []byte("x"), 0o644)
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "one")
+
+	// A linked worktree has a .git file instead of a folder.
+	wt := filepath.Join(parent, "wt")
+	git(t, repo, "worktree", "add", "-q", wt)
+	for name, dir := range map[string]string{"repo": repo, "worktree": wt} {
+		root, hidden, cleanup, err := Prepare(dir)
+		if err != nil || len(hidden) != 1 {
+			t.Fatalf("%s: %v %v", name, hidden, err)
+		}
+		if filepath.Dir(root) != parent {
+			t.Errorf("%s: mirror %s is not beside the repo", name, root)
+		}
+		if out := git(t, root, "log", "--oneline"); !strings.Contains(out, "one") {
+			t.Errorf("%s: history not reachable through the mirror: %q", name, out)
+		}
+		cleanup()
+		if _, err := os.Stat(root); err == nil {
+			t.Errorf("%s: mirror not removed", name)
+		}
 	}
 }

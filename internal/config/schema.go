@@ -4,15 +4,18 @@ package config
 type Config struct {
 	ConfigDir string `yaml:"-"`
 	// TrustRepo is set by --trust-repo-policy only, never by a config file.
-	TrustRepo  bool            `yaml:"-"`
-	Version    int             `yaml:"version"`
-	Engine     string          `yaml:"engine"` // auto | external | embedded
-	Offline    bool            `yaml:"offline,omitempty"`
-	Scanners   ScannersConfig  `yaml:"scanners"`
-	Ignore     IgnoreConfig    `yaml:"ignore"`
-	Thresholds ThresholdConfig `yaml:"thresholds"`
-	Output     OutputConfig    `yaml:"output"`
-	Cloud      CloudConfig     `yaml:"cloud"`
+	TrustRepo bool `yaml:"-"`
+	// HistoryRange limits the history secret scan to a git revision range such as
+	// "@{u}..HEAD". Empty means the last 200 commits. Set by the pre-push guard.
+	HistoryRange string          `yaml:"-"`
+	Version      int             `yaml:"version"`
+	Engine       string          `yaml:"engine"` // auto | external | embedded
+	Offline      bool            `yaml:"offline,omitempty"`
+	Scanners     ScannersConfig  `yaml:"scanners"`
+	Ignore       IgnoreConfig    `yaml:"ignore"`
+	Thresholds   ThresholdConfig `yaml:"thresholds"`
+	Output       OutputConfig    `yaml:"output"`
+	Cloud        CloudConfig     `yaml:"cloud"`
 }
 
 // ScannersConfig controls individual scanning engine options.
