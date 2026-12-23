@@ -41,6 +41,7 @@ ignore:
     - "**/.sentinel/**"
     - "testdata/**"
     - "rules/tests/**"
+    - "rules/testdata/**" # deliberately vulnerable samples used to measure the rules
     - "**/*_test.go"
     - "extension-vscode/**"
     - "plugins/**"

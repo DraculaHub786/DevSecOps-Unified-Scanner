@@ -128,6 +128,8 @@ rules:
               - pattern: $DB.Exec($QUERY, ...)
               - pattern: $TX.Query($QUERY, ...)
               - pattern: $TX.Exec($QUERY, ...)
+          # Only the query string is the sink. Bind values after it are safe.
+          - focus-metavariable: $QUERY
     pattern-sanitizers:
       - patterns:
           - pattern-either:
@@ -233,6 +235,8 @@ rules:
               - pattern: $CURSOR.execute($QUERY, ...)
               - pattern: cursor.execute($QUERY, ...)
               - pattern: db.session.execute($QUERY, ...)
+          # Only the query string is the sink. Bind values after it are safe.
+          - focus-metavariable: $QUERY
     pattern-sanitizers:
       - patterns:
           - pattern-either:
@@ -249,10 +253,13 @@ rules:
 
   - id: org-java-sql-injection-concat
     patterns:
+      # $A + $B also matches "a" + x + "b", which is parsed as ("a" + x) + "b".
       - pattern-either:
-          - pattern: $STMT.executeQuery("..." + $INPUT)
-          - pattern: $STMT.executeUpdate("..." + $INPUT)
-          - pattern: $STMT.execute("..." + $INPUT)
+          - pattern: $STMT.executeQuery($A + $B)
+          - pattern: $STMT.executeUpdate($A + $B)
+          - pattern: $STMT.execute($A + $B)
+          - pattern: $STMT.executeQuery(String.format(...))
+      - pattern-not: $STMT.$M("..." + "...")
     message: Dynamic SQL execution via String concatenation. Use java.sql.PreparedStatement with parameter binding.
     severity: ERROR
     languages: [java]
@@ -387,11 +394,9 @@ rules:
   - id: org-python-requests-verify-false
     patterns:
       - pattern-either:
-          - pattern: requests.get(..., verify=False, ...)
-          - pattern: requests.post(..., verify=False, ...)
-          - pattern: requests.put(..., verify=False, ...)
-          - pattern: requests.delete(..., verify=False, ...)
-          - pattern: requests.request(..., verify=False, ...)
+          - pattern: requests.$M(..., verify=False, ...)
+          - pattern: httpx.$M(..., verify=False, ...)
+          - pattern: $S.verify = False
     message: Disabling TLS verification (verify=False) exposes HTTP traffic to credential theft and MitM interception.
     severity: ERROR
     languages: [python]
@@ -586,11 +591,24 @@ rules:
       confidence: "high"
 
   - id: org-python-path-traversal-open
-    patterns:
-      - pattern-either:
-          - pattern: open(os.path.join(..., $INPUT))
-          - pattern: open(f".../{$INPUT}")
-    message: Opening paths constructed with dynamic input without verifying realpath containment allows path traversal attacks.
+    mode: taint
+    pattern-sources:
+      - pattern: request.args
+      - pattern: request.form
+      - pattern: request.values
+      - pattern: request.json
+      - pattern: request.data
+      - pattern: request.GET
+      - pattern: request.POST
+    pattern-sanitizers:
+      - pattern: os.path.basename(...)
+      - pattern: werkzeug.utils.secure_filename(...)
+      - pattern: secure_filename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: open($PATH, ...)
+          - focus-metavariable: $PATH
+    message: A file path built from request input reaches open() without os.path.basename or secure_filename, which allows path traversal (../).
     severity: ERROR
     languages: [python]
     metadata:
@@ -619,8 +637,13 @@ rules:
 
   - id: org-python-unsafe-yaml-load
     patterns:
-      - pattern: yaml.load($STREAM)
-    message: yaml.load without Loader=yaml.SafeLoader or using yaml.unsafe_load allows arbitrary Python object instantiation and code execution. Use yaml.safe_load().
+      - pattern-either:
+          - pattern: yaml.load($STREAM)
+          - pattern: yaml.load($STREAM, Loader=yaml.Loader)
+          - pattern: yaml.load($STREAM, Loader=yaml.UnsafeLoader)
+          - pattern: yaml.load($STREAM, Loader=yaml.CLoader)
+          - pattern: yaml.unsafe_load($STREAM)
+    message: yaml.load with the default or an unsafe Loader (or yaml.unsafe_load) allows arbitrary Python object instantiation and code execution. Use yaml.safe_load().
     severity: ERROR
     languages: [python]
     metadata:
@@ -649,6 +672,9 @@ rules:
           - pattern: DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(...)
           - pattern: javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(...)
           - pattern: $F.newDocumentBuilder().parse(...)
+      - pattern-not-inside: |
+          $F.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+          ...
     message: DocumentBuilder XML parser created without disabling DOCTYPE declarations or external entity resolution is vulnerable to XXE.
     severity: ERROR
     languages: [java]
@@ -680,12 +706,20 @@ rules:
   # 8. WEB VULNERABILITIES: SSRF, CORS, REDIRECT (CWE-918, CWE-601, CWE-942)
   # ==========================================
   - id: org-js-open-redirect
-    patterns:
-      - pattern-either:
-          - pattern: $RES.redirect($REQ.query.$URL)
-          - pattern: $RES.redirect($REQ.params.$URL)
-          - pattern: $RES.redirect($REQ.body.$URL)
-    message: Unvalidated URL redirect using raw request parameter allows phishing and open redirect attacks.
+    mode: taint
+    pattern-sources:
+      - pattern: $REQ.query
+      - pattern: $REQ.params
+      - pattern: $REQ.body
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.redirect($URL)
+              - pattern: $RES.redirect($CODE, $URL)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: encodeURIComponent(...)
+    message: A redirect target taken from the request is used without validation against an allow-list of local paths, which enables open-redirect phishing.
     severity: ERROR
     languages: [javascript, typescript]
     metadata:
@@ -695,11 +729,24 @@ rules:
       confidence: "high"
 
   - id: org-python-open-redirect
-    patterns:
-      - pattern-either:
-          - pattern: redirect(request.args.get($PARAM))
-          - pattern: redirect(request.GET.get($PARAM))
-    message: Redirecting directly to an untrusted URL parameter facilitates phishing attacks. Validate against an internal URL whitelist.
+    mode: taint
+    pattern-sources:
+      - pattern: request.args
+      - pattern: request.form
+      - pattern: request.values
+      - pattern: request.json
+      - pattern: request.data
+      - pattern: request.GET
+      - pattern: request.POST
+    pattern-sinks:
+      - patterns:
+          - pattern: redirect($URL, ...)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: url_for(...)
+      - pattern: url_has_allowed_host_and_scheme(...)
+      - pattern: is_safe_url(...)
+    message: Redirecting to a URL taken from the request facilitates phishing. Validate it against an allow-list of internal paths.
     severity: ERROR
     languages: [python]
     metadata:
@@ -733,44 +780,76 @@ rules:
       confidence: "high"
 
   - id: org-js-ssrf-axios-fetch
-    patterns:
-      - pattern-either:
-          - pattern: axios.get($REQ.query.$URL, ...)
-          - pattern: axios.post($REQ.query.$URL, ...)
-          - pattern: fetch($REQ.query.$URL, ...)
-    message: Making server-side HTTP requests directly to a user-supplied URL without allowlisting or IP validation exposes internal cloud metadata (SSRF).
+    mode: taint
+    pattern-sources:
+      - pattern: $REQ.query
+      - pattern: $REQ.params
+      - pattern: $REQ.body
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: axios.get($URL, ...)
+              - pattern: axios.post($URL, ...)
+              - pattern: axios.put($URL, ...)
+              - pattern: axios.delete($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: fetch($URL, ...)
+              - pattern: got($URL, ...)
+              - pattern: http.get($URL, ...)
+              - pattern: https.get($URL, ...)
+          - focus-metavariable: $URL
+    message: A request is made to a URL taken from user input without host validation, which can lead to Server-Side Request Forgery (SSRF).
     severity: ERROR
     languages: [javascript, typescript]
     metadata:
       cwe: "CWE-918"
-      owasp: "A10:2021-Server-Side Request Forgery (SSRF)"
+      owasp: "A10:2021-Server-Side Request Forgery"
       category: "sast"
       confidence: "high"
 
   - id: org-python-ssrf-requests
-    patterns:
-      - pattern-either:
-          - pattern: requests.get(request.args.get(...), ...)
-          - pattern: requests.post(request.args.get(...), ...)
-          - pattern: urllib.request.urlopen(request.args.get(...))
-    message: Request made directly to user-supplied endpoint without IP/hostname validation can lead to Server-Side Request Forgery (SSRF).
+    mode: taint
+    pattern-sources:
+      - pattern: request.args
+      - pattern: request.form
+      - pattern: request.values
+      - pattern: request.json
+      - pattern: request.data
+      - pattern: request.GET
+      - pattern: request.POST
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.get($URL, ...)
+              - pattern: requests.post($URL, ...)
+              - pattern: requests.put($URL, ...)
+              - pattern: requests.delete($URL, ...)
+              - pattern: requests.head($URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: httpx.get($URL, ...)
+          - focus-metavariable: $URL
+    message: A request is made to a URL taken from user input without host validation, which can lead to Server-Side Request Forgery (SSRF).
     severity: ERROR
     languages: [python]
     metadata:
       cwe: "CWE-918"
-      owasp: "A10:2021-Server-Side Request Forgery (SSRF)"
+      owasp: "A10:2021-Server-Side Request Forgery"
       category: "sast"
       confidence: "high"
 
   - id: org-js-cookie-missing-httponly-secure
     patterns:
-      - pattern: |
-          res.cookie($NAME, $VAL, {
-            ...,
-            httpOnly: false,
-            ...
-          })
-    message: "Cookie set with httpOnly:false allows client-side JavaScript access, increasing susceptibility to XSS session hijacking."
+      - pattern-either:
+          - pattern: 'res.cookie($N, $V, {..., httpOnly: false, ...})'
+          - pattern: 'res.cookie($N, $V, {..., secure: false, ...})'
+          - pattern: res.cookie($N, $V)
+          - patterns:
+              - pattern: res.cookie($N, $V, {...})
+              - pattern-not: 'res.cookie($N, $V, {..., httpOnly: $X, ...})'
+          - patterns:
+              - pattern: res.cookie($N, $V, {...})
+              - pattern-not: 'res.cookie($N, $V, {..., secure: $X, ...})'
+    message: "A cookie set without httpOnly and secure can be read by client-side JavaScript (XSS session hijacking) and sent over plain HTTP."
     severity: WARNING
     languages: [javascript, typescript]
     metadata:
@@ -847,16 +926,23 @@ rules:
     patterns:
       - pattern-either:
           - pattern: new File($DIR, $INPUT)
+          - pattern: new File("..." + $INPUT)
           - pattern: new FileInputStream(new File($DIR, $INPUT))
           - pattern: Paths.get($DIR, $INPUT)
-    message: Instantiating File paths from user input without canonicalization or directory containment checks facilitates path traversal.
+          - pattern: Paths.get("..." + $INPUT)
+      # A constant name, or only the final path element (getName), cannot traverse.
+      - pattern-not: new File($DIR, "...")
+      - pattern-not: new File($DIR, $X.getName())
+      - pattern-not: Paths.get($DIR, "...")
+      - pattern-not: Paths.get($DIR, $X.getFileName().toString())
+    message: A File path built from input without canonicalization or a directory-containment check allows path traversal. Use only getName() of the input, or compare getCanonicalPath() to the base directory.
     severity: ERROR
     languages: [java]
     metadata:
       cwe: "CWE-22"
       owasp: "A01:2021-Broken Access Control"
       category: "sast"
-      confidence: "high"
+      confidence: "medium"
 
   - id: org-java-hardcoded-crypto-key
     patterns:
@@ -903,7 +989,18 @@ rules:
       - pattern-either:
           - pattern: $COOKIE.setHttpOnly(false)
           - pattern: $COOKIE.setSecure(false)
-    message: Cookie configured with HttpOnly=false or Secure=false allows script access and non-TLS transmission.
+          - pattern: $R.addCookie(new Cookie(...))
+          - patterns:
+              - pattern: $R.addCookie($C)
+              - pattern-not-inside: |
+                  $C.setHttpOnly(true);
+                  ...
+          - patterns:
+              - pattern: $R.addCookie($C)
+              - pattern-not-inside: |
+                  $C.setSecure(true);
+                  ...
+    message: A cookie that is not HttpOnly and Secure allows script access and transmission over plain HTTP.
     severity: WARNING
     languages: [java]
     metadata:
@@ -930,19 +1027,16 @@ rules:
   - id: org-go-cookie-missing-httponly-secure
     patterns:
       - pattern-either:
-          - pattern: |
-              http.Cookie{
-                ...,
-                HttpOnly: false,
-                ...
-              }
-          - pattern: |
-              http.Cookie{
-                ...,
-                Secure: false,
-                ...
-              }
-    message: Go http.Cookie with HttpOnly=false or Secure=false exposes sensitive cookies to XSS or unencrypted network eavesdropping.
+          - pattern: 'http.Cookie{..., HttpOnly: false, ...}'
+          - pattern: 'http.Cookie{..., Secure: false, ...}'
+          # A flag that is not set at all defaults to false.
+          - patterns:
+              - pattern: http.Cookie{...}
+              - pattern-not: 'http.Cookie{..., HttpOnly: $X, ...}'
+          - patterns:
+              - pattern: http.Cookie{...}
+              - pattern-not: 'http.Cookie{..., Secure: $X, ...}'
+    message: A Go http.Cookie without HttpOnly or Secure exposes the cookie to XSS or to unencrypted network eavesdropping.
     severity: WARNING
     languages: [go]
     metadata:
@@ -952,18 +1046,36 @@ rules:
       confidence: "medium"
 
   - id: org-go-open-redirect
-    patterns:
-      - pattern-either:
-          - pattern: http.Redirect($W, $R, $R.URL.Query().Get(...), ...)
-          - pattern: http.Redirect($W, $R, $R.FormValue(...), ...)
-    message: HTTP redirect target read directly from user request parameters enables open redirect phishing.
+    mode: taint
+    pattern-sources:
+      - pattern: $R.URL.Query().Get(...)
+      - pattern: $R.FormValue(...)
+      - pattern: $R.PostFormValue(...)
+      - pattern: $R.PathValue(...)
+      - pattern: $C.Query(...)
+      - pattern: $C.Param(...)
+      - pattern: $C.PostForm(...)
+      - pattern: $C.QueryParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: http.Redirect($W, $R, $URL, ...)
+              - pattern: $C.Redirect($CODE, $URL)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      # "if !strings.HasPrefix(target, "/") {...}" counts as validating target.
+      - by-side-effect: true
+        patterns:
+          - pattern: $X
+          - pattern-inside: strings.HasPrefix($X, "/")
+    message: A redirect target taken from the request is used without checking that it is a local path, which enables open-redirect phishing.
     severity: ERROR
     languages: [go]
     metadata:
       cwe: "CWE-601"
       owasp: "A01:2021-Broken Access Control"
       category: "sast"
-      confidence: "high"
+      confidence: "medium"
 
   - id: org-cors-wildcard-header
     patterns:
@@ -1029,6 +1141,8 @@ rules:
       - pattern-either:
           - pattern: jinja2.Template($INPUT).render(...)
           - pattern: render_template_string($INPUT, ...)
+      - pattern-not: jinja2.Template("...").render(...)
+      - pattern-not: render_template_string("...", ...)
     message: Rendering untrusted user input directly with Jinja2 allows Server-Side Template Injection (SSTI) and arbitrary code execution.
     severity: ERROR
     languages: [python]
@@ -1068,13 +1182,21 @@ rules:
       confidence: "high"
 
   - id: org-php-command-injection
-    patterns:
-      - pattern-either:
-          - pattern: exec($INPUT)
-          - pattern: system($INPUT)
-          - pattern: passthru($INPUT)
-          - pattern: shell_exec($INPUT)
-    message: Unsanitized input passed directly to PHP system shell command. Use escapeshellarg() or avoid shell execution.
+    mode: taint
+    pattern-sources:
+      - pattern: $_GET
+      - pattern: $_POST
+      - pattern: $_REQUEST
+      - pattern: $_COOKIE
+    pattern-sanitizers:
+      - pattern: escapeshellarg(...)
+      - pattern: escapeshellcmd(...)
+    pattern-sinks:
+      - pattern: exec(...)
+      - pattern: system(...)
+      - pattern: passthru(...)
+      - pattern: shell_exec(...)
+    message: Request input reaches a PHP shell command without escapeshellarg(). Use escapeshellarg() or avoid the shell.
     severity: ERROR
     languages: [php]
     metadata:
@@ -1112,8 +1234,8 @@ rules:
   - id: org-csharp-sql-injection
     patterns:
       - pattern-either:
-          - pattern: new SqlCommand("..." + $INPUT, ...)
-          - pattern: $CMD.CommandText = "..." + $INPUT
+          - pattern: new SqlCommand($A + $B, ...)
+          - pattern: $CMD.CommandText = $A + $B
     message: Dynamic SQL execution via string concatenation in C#. Use parameterized SqlCommand with Parameters.AddWithValue().
     severity: ERROR
     languages: [csharp]
@@ -1182,9 +1304,13 @@ rules:
   - id: org-ruby-command-injection
     patterns:
       - pattern-either:
+          - pattern: system("...#{$X}...")
+          - pattern: exec("...#{$X}...")
+          - pattern: '`...#{$X}...`'
+          - pattern: '%x(...#{$X}...)'
           - pattern: system("..." + $INPUT)
           - pattern: exec($INPUT)
-    message: Unsanitized command execution in Ruby via system/exec. Use array arguments system(cmd, arg1, arg2) to avoid shell interpolation.
+    message: Interpolated input reaches a Ruby shell command via system, exec or backticks. Use the array form, for example system("ping", "-c", "1", host), to avoid shell interpolation.
     severity: ERROR
     languages: [ruby]
     metadata:

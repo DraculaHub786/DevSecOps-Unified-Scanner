@@ -6,7 +6,10 @@ function test_php($conn, $pdo, $input) {
     $conn->query("SELECT * FROM users WHERE id = " . $input);
 
     // ruleid: org-php-command-injection
-    exec($input);
+    exec("ping " . $_GET['host']);
+
+    // ok: org-php-command-injection
+    exec("ping " . escapeshellarg($_GET['host']));
 
     // ruleid: org-php-unsafe-deserialization
     unserialize($input);

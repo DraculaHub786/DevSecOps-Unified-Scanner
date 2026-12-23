@@ -30,7 +30,13 @@ def test_py(cursor, user_input):
     random.random()
 
     # ruleid: org-python-path-traversal-open
-    open(os.path.join("/base", user_input))
+    open(os.path.join("/base", request.args["name"]))
+
+    # ok: org-python-path-traversal-open
+    open(os.path.join("/base", os.path.basename(request.args["name"])))
+
+    # ok: org-python-path-traversal-open
+    open("/etc/app/config.yml")
 
     # ruleid: org-python-unsafe-pickle
     pickle.loads(user_input)
