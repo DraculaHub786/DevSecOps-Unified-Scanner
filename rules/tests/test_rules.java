@@ -9,6 +9,7 @@ import javax.servlet.http.HttpServletResponse;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.springframework.web.bind.annotation.CrossOrigin;
 
+// ruleid: org-java-spring-cors-wildcard
 @CrossOrigin("*")
 public class TestRules {
     public void test(Statement stmt, String input, InputStream stream, HttpServletResponse resp, Cookie cookie, DirContext ctx) throws Exception {
@@ -23,9 +24,6 @@ public class TestRules {
 
         // ruleid: org-java-xxe-document-builder
         DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(stream);
-
-        // ruleid: org-java-spring-cors-wildcard
-        // @CrossOrigin("*")
 
         // ruleid: org-java-jackson-unsafe-deserialization
         mapper.enableDefaultTyping();

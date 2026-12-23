@@ -13,8 +13,8 @@ public class TestCSharp {
         // ruleid: org-csharp-command-injection
         Process.Start(input);
 
-        // ruleid: org-csharp-unsafe-deserialization
         var bf = new BinaryFormatter();
+        // ruleid: org-csharp-unsafe-deserialization
         bf.Deserialize(stream);
 
         // ruleid: org-csharp-weak-crypto-md5

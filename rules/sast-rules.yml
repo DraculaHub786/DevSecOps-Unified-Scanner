@@ -50,7 +50,11 @@ rules:
       confidence: "high"
 
   - id: org-hardcoded-credential-camelcase
-    pattern-regex: '(?i)(?:password|passwd|passphrase|secret|api_key|apikey|api_token|apitoken|access_token|accesstoken|client_secret|clientsecret|private_key|privatekey)\s*(?::=|=|:)\s*"[^"\s]{8,}"'
+    patterns:
+      # The value must be 8+ characters with a digit or symbol, so plain words such as
+      # a tool name in a map do not match. PCRE lookaheads are supported by Semgrep.
+      - pattern-regex: '(?i)(?:password|passwd|passphrase|secret|api_key|apikey|api_token|apitoken|access_token|accesstoken|client_secret|clientsecret|private_key|privatekey)\s*(?::=|=|:)\s*"(?=[^"\s]{8,}")(?=[^"\s]*[0-9!@#$%^&*])[^"\s]+"'
+      - pattern-not-regex: '(?i)"[^"]*(?:changeme|change_me|example|placeholder|your[_-]|dummy|xxxx|<[^>]+>|\$\{)[^"]*"'
     message: Hardcoded credential literal assigned to a password/secret/token field. Load it from an environment variable or secret manager.
     severity: ERROR
     languages: [go, javascript, typescript, python, java, csharp, ruby, php]
@@ -182,6 +186,8 @@ rules:
               - pattern: pool.query($QUERY, ...)
               - pattern: knex.raw($QUERY, ...)
               - pattern: sequelize.query($QUERY, ...)
+          # Only the query string is the sink. Bind values in the argument list are safe.
+          - focus-metavariable: $QUERY
     pattern-propagators:
       - pattern: $Q = $X + $Y
         from: $Y
@@ -298,10 +304,18 @@ rules:
     patterns:
       - pattern-either:
           - pattern: eval($CODE)
+          - pattern: new Function(...)
           - pattern: Function($CODE)
-          - pattern: setTimeout($CODE, ...)
-          - pattern: setInterval($CODE, ...)
-    message: Dynamic code evaluation using eval() or Function() allows remote code execution (RCE).
+          # Timers only execute code when the first argument is a string.
+          - pattern: setTimeout("...", ...)
+          - pattern: setInterval("...", ...)
+          - pattern: setTimeout($A + $B, ...)
+          - pattern: setInterval($A + $B, ...)
+          - pattern: setTimeout(`...${$X}...`, ...)
+          - pattern: setInterval(`...${$X}...`, ...)
+      - pattern-not: eval("...")
+      - pattern-not: new Function("...")
+    message: Dynamic code evaluation using eval(), Function() or a string passed to a timer allows remote code execution (RCE). Pass a function instead.
     severity: ERROR
     languages: [javascript, typescript]
     metadata:
@@ -470,7 +484,20 @@ rules:
 
   - id: org-go-insecure-random-number
     patterns:
-      - pattern: math/rand.$FUNC(...)
+      # math/rand only: crypto/rand.Int takes (reader, max) and has none of these names.
+      - pattern-either:
+          - pattern: rand.Int()
+          - pattern: rand.Intn(...)
+          - pattern: rand.Int31()
+          - pattern: rand.Int31n(...)
+          - pattern: rand.Int63()
+          - pattern: rand.Int63n(...)
+          - pattern: rand.Uint32()
+          - pattern: rand.Uint64()
+          - pattern: rand.Float32()
+          - pattern: rand.Float64()
+          - pattern: rand.Perm(...)
+          - pattern: rand.Shuffle(...)
     message: math/rand produces pseudorandom sequences unsuitable for cryptographic or security-sensitive values (tokens, salts, keys). Use crypto/rand.
     severity: WARNING
     languages: [go]
@@ -511,18 +538,30 @@ rules:
   # 6. PATH TRAVERSAL (CWE-22)
   # ==========================================
   - id: org-go-path-traversal-open
-    patterns:
-      - pattern-either:
-          - pattern: os.Open(filepath.Join(..., $INPUT))
-          - pattern: os.ReadFile(filepath.Join(..., $INPUT))
-          - pattern: ioutil.ReadFile(filepath.Join(..., $INPUT))
-          - pattern: os.ReadFile($INPUT)
-          - pattern: ioutil.ReadFile($INPUT)
-          - pattern: os.Open($INPUT)
-      - pattern-not: os.ReadFile("...")
-      - pattern-not: ioutil.ReadFile("...")
-      - pattern-not: os.Open("...")
-    message: Joining user-controlled path parameters with filepath.Join without filepath.Clean and prefix checks allows directory traversal (dot-dot-slash / ../).
+    mode: taint
+    pattern-sources:
+      - pattern: $R.URL.Query().Get(...)
+      - pattern: $R.FormValue(...)
+      - pattern: $R.PostFormValue(...)
+      - pattern: $R.PathValue(...)
+      - pattern: $R.URL.Path
+      - pattern: mux.Vars($R)[...]
+      - pattern: $C.Param(...)
+      - pattern: $C.Query(...)
+      - pattern: $C.PostForm(...)
+      - pattern: $C.QueryParam(...)
+      - pattern: $C.FormValue(...)
+    pattern-sanitizers:
+      - pattern: filepath.Base(...)
+      - pattern: path.Base(...)
+      - pattern: securejoin.SecureJoin(...)
+    pattern-sinks:
+      - pattern: os.Open(...)
+      - pattern: os.OpenFile(...)
+      - pattern: os.ReadFile(...)
+      - pattern: ioutil.ReadFile(...)
+      - pattern: http.ServeFile($W, $R, ...)
+    message: A file path built from request input reaches a file open or read without filepath.Base or a prefix check, which allows directory traversal (../).
     severity: ERROR
     languages: [go]
     metadata:
@@ -625,6 +664,9 @@ rules:
           - pattern: MessageDigest.getInstance("MD5")
           - pattern: MessageDigest.getInstance("SHA-1")
           - pattern: MessageDigest.getInstance("SHA1")
+          - pattern: java.security.MessageDigest.getInstance("MD5")
+          - pattern: java.security.MessageDigest.getInstance("SHA-1")
+          - pattern: java.security.MessageDigest.getInstance("SHA1")
     message: MD5 and SHA-1 are cryptographically broken. Use MessageDigest.getInstance("SHA-256").
     severity: WARNING
     languages: [java]
@@ -755,9 +797,12 @@ rules:
   - id: org-go-bind-all-interfaces
     patterns:
       - pattern-either:
-          - pattern: net.Listen("tcp", ":0")
-          - pattern: net.Listen("tcp", ":$PORT")
-          - pattern: http.ListenAndServe(":$PORT", ...)
+          - pattern: net.Listen("tcp", $ADDR)
+          - pattern: http.ListenAndServe($ADDR, ...)
+      # Metavariables do not work inside Go string literals, so match the text.
+      - metavariable-regex:
+          metavariable: $ADDR
+          regex: ^"(0\.0\.0\.0|\[::\])?:[0-9]*"$
     message: Service explicitly binds to all network interfaces (0.0.0.0 / inaddr_any). Verify whether internal services should bind strictly to 127.0.0.1.
     severity: INFO
     languages: [go]
@@ -951,7 +996,11 @@ rules:
       confidence: "high"
 
   - id: org-jwt-none-algorithm-python
-    pattern: 'algorithms=["none"]'
+    patterns:
+      - pattern-either:
+          - pattern: $J.decode(..., algorithms=["none"], ...)
+          - pattern: $J.decode(..., algorithms=[..., "none", ...], ...)
+          - pattern: $J.decode(..., algorithms=["None"], ...)
     message: Insecure JWT configuration allowing 'none' algorithm disables cryptographic signature verification.
     severity: ERROR
     languages: [python]

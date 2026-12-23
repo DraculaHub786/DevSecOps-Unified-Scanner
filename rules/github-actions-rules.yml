@@ -37,12 +37,11 @@ rules:
 
   - id: org-gha-untrusted-event-injection
     patterns:
+      # Only inside a run: step. The same expression under env: is the safe pattern.
       - pattern-either:
-          - pattern-inside: |
-              run: $...CMD
-          - pattern: |
-              run: $...CMD
-      - pattern-regex: '(?i)\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|head_commit|review|discussion)\.(?:title|body|message|head\.ref|author_association)|github\.head_ref)'
+          - pattern-regex: '(?m)^[ \t-]*run:[ \t]*(?![|>])[^\n]*?(?P<INJ>\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|head_commit|review|discussion)\.(?:title|body|message|head\.ref|author_association)|github\.head_ref)[^}]*\}\})'
+          - pattern-regex: '(?m)^(?P<IND>[ \t]*)run:[ \t]*[|>][-+]?[ \t]*\n(?:(?P=IND)[ \t]+[^\n]*\n|[ \t]*\n)*?(?P=IND)[ \t]+[^\n]*?(?P<INJ>\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|head_commit|review|discussion)\.(?:title|body|message|head\.ref|author_association)|github\.head_ref)[^}]*\}\})'
+      - focus-metavariable: $INJ
     message: Unsafe GitHub Actions expression injection detected in command; interpolate via environment variables instead.
     severity: ERROR
     languages: [yaml]

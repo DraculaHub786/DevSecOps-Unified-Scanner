@@ -39,12 +39,12 @@ var popularPyPI = []string{
 }
 
 var knownMalicious = map[string]string{
-	"npm:event-stream@3.3.6":       "Compromised release injecting flatmap-stream cryptocurrency stealer",
-	"npm:colors@1.4.44-liberty-2":  "Sabotaged package release causing infinite loops",
-	"npm:faker@6.6.6":              "Sabotaged package release breaking dependents",
-	"pypi:ctx@0.2.2":               "Compromised PyPI release exfiltrating environment variables",
+	"npm:event-stream@3.3.6":        "Compromised release injecting flatmap-stream cryptocurrency stealer",
+	"npm:colors@1.4.44-liberty-2":   "Sabotaged package release causing infinite loops",
+	"npm:faker@6.6.6":               "Sabotaged package release breaking dependents",
+	"pypi:ctx@0.2.2":                "Compromised PyPI release exfiltrating environment variables",
 	"pypi:colorama@0.4.6-malicious": "Known malicious counterfeit package",
-	"pypi:colourama@0.1.6":         "Typosquatting package imitating colorama",
+	"pypi:colourama@0.1.6":          "Typosquatting package imitating colorama",
 }
 
 // ScanManifests checks package.json and requirements.txt manifests for typosquatted

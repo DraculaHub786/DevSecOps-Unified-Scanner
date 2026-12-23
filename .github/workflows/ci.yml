@@ -122,9 +122,19 @@ jobs:
       - name: Install Pinned Scanner Engines
         run: bash plugins/install.sh
 
+      # A pull request must not be able to weaken its own scan by editing .sentinel.yml,
+      # so on PRs the policy comes from the base branch. Pushes use their own file.
+      - name: Select scan policy
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git show "origin/${{ github.base_ref }}:.sentinel.yml" > "$RUNNER_TEMP/policy.yml"
+          else
+            cp .sentinel.yml "$RUNNER_TEMP/policy.yml"
+          fi
+
       - name: Self-Scan Repository
         run: |
-          go run ./cmd/sentinel scan . --ci --trust-repo-policy --fail-on=critical --format sarif --out results.sarif
+          go run ./cmd/sentinel scan . --ci --config "$RUNNER_TEMP/policy.yml" --fail-on=critical --format sarif --out results.sarif
 
       - name: Upload SARIF to GitHub Code Scanning
         if: always()

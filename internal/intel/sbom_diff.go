@@ -51,10 +51,10 @@ func LoadSBOM(path string) ([]SBOMComponent, error) {
 			} `json:"licenses"`
 		} `json:"components"`
 		Packages []struct {
-			Name              string `json:"name"`
-			VersionInfo       string `json:"versionInfo"`
-			LicenseConcluded  string `json:"licenseConcluded"`
-			LicenseDeclared   string `json:"licenseDeclared"`
+			Name             string `json:"name"`
+			VersionInfo      string `json:"versionInfo"`
+			LicenseConcluded string `json:"licenseConcluded"`
+			LicenseDeclared  string `json:"licenseDeclared"`
 		} `json:"packages"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {

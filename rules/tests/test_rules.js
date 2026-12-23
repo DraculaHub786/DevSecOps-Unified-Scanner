@@ -2,16 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const child_process = require('child_process');
 const crypto = require('crypto');
+// ruleid: org-hardcoded-credential-camelcase
 const DBPassword = "SuperSecretPassword123!";
 const axios = require('axios');
 const cors = require('cors');
 
 function testJS(req, res, db, input) {
-  // ruleid: org-js-sql-injection-concat
-  db.query("SELECT * FROM users WHERE id = " + input);
+  // ruleid: org-js-sql-injection-concat, org-js-sql-injection-direct
+  db.query("SELECT * FROM users WHERE id = " + req.params.id);
 
-  // ruleid: org-js-sql-injection-concat
   const query = "SELECT * FROM users WHERE id = '" + req.params.id + "'";
+  // ruleid: org-js-sql-injection-concat
   db.query(query);
 
   // ok: org-js-sql-injection-concat
@@ -20,7 +21,7 @@ function testJS(req, res, db, input) {
   // ruleid: org-js-command-injection-exec
   child_process.exec(input);
 
-  // ruleid: org-js-sql-injection-direct
+  // ruleid: org-js-sql-injection-direct, org-js-sql-injection-concat
   db.query("SELECT * FROM users WHERE id = " + req.query.id);
 
   // ruleid: org-js-code-injection-eval
@@ -77,4 +78,17 @@ function routesBeforeAndAfterGlobalLimiter(app, save) {
   app.use(rateLimit({ max: 10 }));
   // ok: org-js-route-missing-rate-limit
   app.put("/late", save);
+}
+
+function timersAndEval(userCode, saveTimeout) {
+  // ok: org-js-code-injection-eval
+  setTimeout(async () => { await save(); }, 100);
+  // ok: org-js-code-injection-eval
+  setTimeout(function () { save(); }, 100);
+  // ok: org-js-code-injection-eval
+  setInterval(tick, 1000);
+  // ruleid: org-js-code-injection-eval
+  setTimeout("run(" + userCode + ")", 100);
+  // ruleid: org-js-code-injection-eval
+  new Function(userCode);
 }

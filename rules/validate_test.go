@@ -1,9 +1,12 @@
 package rules
 
 import (
+	"context"
+	"net"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestRulePackLoads is a regression guard for the worst failure mode this project hit
@@ -19,7 +22,18 @@ func TestRulePackLoads(t *testing.T) {
 		t.Skip("semgrep not installed; skipping rule pack validation")
 	}
 
-	out, _ := exec.Command(semgrepBin, "--validate", "--config", "sast-rules.yml").CombinedOutput()
+	// "semgrep --validate" downloads Semgrep's own rule lints from semgrep.dev. Without
+	// network access it retries for about 90 seconds and then fails, which is not a rule
+	// problem, so skip instead of failing.
+	conn, dialErr := net.DialTimeout("tcp", "semgrep.dev:443", 3*time.Second)
+	if dialErr != nil {
+		t.Skip("semgrep.dev is unreachable; skipping rule pack validation")
+	}
+	conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, semgrepBin, "--validate", "--config", "sast-rules.yml").CombinedOutput()
 	output := string(out)
 
 	// The success line reads "found 0 configuration error(s)", so a naive substring

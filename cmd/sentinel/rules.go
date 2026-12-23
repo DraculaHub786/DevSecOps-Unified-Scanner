@@ -262,17 +262,8 @@ func newRulesTestCmd() *cobra.Command {
 						ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 						defer cancel()
 
-						testCmd := exec.CommandContext(ctx, semgrepPath, "--test", "rules/")
-						var testOut, testErr bytes.Buffer
-						testCmd.Stdout = &testOut
-						testCmd.Stderr = &testErr
-
-						if err := testCmd.Run(); err != nil {
-							errMsg := testErr.String()
-							if errMsg == "" {
-								errMsg = testOut.String()
-							}
-							failed = append(failed, fmt.Sprintf("semgrep --test rules/ failed: %v\n%s", err, strings.TrimSpace(errMsg)))
+						if err := runFixtureTests(ctx, semgrepPath, ruleFiles, "rules/tests"); err != nil {
+							failed = append(failed, err.Error())
 						} else {
 							fmt.Fprintln(out, "  ✅ Native Semgrep fixture tests (positive & negative #ruleid / #ok) PASSED")
 						}

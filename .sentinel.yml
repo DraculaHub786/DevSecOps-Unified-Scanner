@@ -44,6 +44,7 @@ ignore:
     - "**/*_test.go"
     - "extension-vscode/**"
     - "plugins/**"
+    - "internal/adapters/gitleaks/rules_gen.json" # regex text of the Gitleaks rules, not secrets
   findings:
     - id: "SENT-81e61a66ac0b"
       reason: "Audited runner execution of verified scanning engines"

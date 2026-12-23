@@ -37,7 +37,15 @@ rules:
 
   - id: org-supplychain-npm-wildcard-dependency
     patterns:
-      - pattern-regex: '"[a-zA-Z0-9@/._-]+"\s*:\s*"(?:\*|latest)"'
+      # Only real dependency tables: "engines": {"node": "*"} is not a dependency.
+      - pattern-either:
+          - pattern: '{..., "dependencies": {..., "$PKG": "*", ...}, ...}'
+          - pattern: '{..., "dependencies": {..., "$PKG": "latest", ...}, ...}'
+          - pattern: '{..., "devDependencies": {..., "$PKG": "*", ...}, ...}'
+          - pattern: '{..., "devDependencies": {..., "$PKG": "latest", ...}, ...}'
+          - pattern: '{..., "optionalDependencies": {..., "$PKG": "*", ...}, ...}'
+          - pattern: '{..., "optionalDependencies": {..., "$PKG": "latest", ...}, ...}'
+      - focus-metavariable: $PKG
     message: Package dependency uses wildcard '*' or 'latest' instead of pinned or bounded semver range.
     severity: WARNING
     languages: [json]

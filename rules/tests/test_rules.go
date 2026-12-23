@@ -29,7 +29,7 @@ func bad(db *sql.DB, input string, r *http.Request) {
 	// ruleid: org-hardcoded-slack-webhook
 	_ = "https://hooks.slack.com/services/T123/B456/7890abcdef"
 
-	// ruleid: org-go-sql-injection-sprintf
+	// ruleid: org-go-sql-injection-sprintf, org-go-sql-injection-concat
 	db.Query(fmt.Sprintf("SELECT * FROM users WHERE id = %s", input))
 
 	// ruleid: org-go-sql-injection-concat
@@ -51,12 +51,12 @@ func bad(db *sql.DB, input string, r *http.Request) {
 	_ = rand.Int()
 
 	// ruleid: org-go-path-traversal-open
-	_, _ = os.Open(filepath.Join("/tmp", input))
+	_, _ = os.Open(filepath.Join("/tmp", r.URL.Query().Get("file")))
 
 	// ruleid: org-go-bind-all-interfaces
 	_, _ = net.Listen("tcp", ":8080")
 
-	// ruleid: org-http-server-timeouts
+	// ruleid: org-http-server-timeouts, org-go-bind-all-interfaces
 	_ = http.ListenAndServe(":8080", nil)
 
 	// ruleid: org-bounded-request-body
@@ -96,4 +96,27 @@ func routeLimitGrouped(g *Engine, h http.HandlerFunc) {
 	g.Use(rateLimit())
 	// ok: org-go-route-missing-rate-limit
 	g.DELETE("/x", h)
+}
+
+func safeFileReads(r *http.Request, configPath string) {
+	// ok: org-go-path-traversal-open
+	_, _ = os.ReadFile(configPath)
+	// ok: org-go-path-traversal-open
+	_, _ = os.Open(filepath.Join("/tmp", "ground_truth.json"))
+	// ok: org-go-path-traversal-open
+	_, _ = os.Open(filepath.Join("/tmp", filepath.Base(r.URL.Query().Get("file"))))
+}
+
+func credentials() {
+	// ruleid: org-hardcoded-credential-camelcase
+	dbPassword := "Sup3rS3cretValue99!"
+	_ = dbPassword
+}
+
+func notCredentials() {
+	// ok: org-hardcoded-credential-camelcase
+	tools := map[string]string{CategorySecret: "gitleaks"}
+	// ok: org-hardcoded-credential-camelcase
+	_ = "password: changeme-please"
+	_ = tools
 }

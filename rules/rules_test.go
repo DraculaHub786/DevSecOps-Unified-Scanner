@@ -235,4 +235,3 @@ func TestRuleCountsMatchFiles(t *testing.T) {
 		t.Errorf("Summary does not contain total count: %s", summary)
 	}
 }
-
